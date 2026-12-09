@@ -1,7 +1,9 @@
 using System.Net;
 using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using SupportDesk;
 
@@ -9,10 +11,35 @@ var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(options =>
     options.Listen(IPAddress.Loopback, builder.Configuration.GetValue("Port", 5129)));
 builder.Services.AddProblemDetails();
-builder.Services.AddControllers()
+builder.Services.AddControllersWithViews()
     .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(
         new JsonStringEnumConverter(allowIntegerValues: false)));
 builder.Services.AddSignalR();
+builder.Services.AddAntiforgery(options =>
+{
+    options.HeaderName = "X-CSRF-Token";
+    options.Cookie.Name = "SupportDesk.Antiforgery";
+    options.Cookie.SameSite = SameSiteMode.Strict;
+    options.SuppressReadingTokenFromFormBody = true;
+});
+builder.Services.AddRateLimiter(options =>
+{
+    options.AddConcurrencyLimiter(EvidenceLimits.UploadPolicy, limit =>
+    {
+        limit.PermitLimit = 2;
+        limit.QueueLimit = 4;
+        limit.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+    });
+    options.AddConcurrencyLimiter(EvidenceLimits.ReadPolicy, limit =>
+    {
+        limit.PermitLimit = 8;
+        limit.QueueLimit = 8;
+        limit.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+    });
+    options.OnRejected = (context, _) => new ValueTask(Results.Problem(
+        statusCode: StatusCodes.Status429TooManyRequests,
+        title: "The screenshot service is busy. Try again in a moment.").ExecuteAsync(context.HttpContext));
+});
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(options =>
     {
@@ -62,6 +89,7 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 app.MapControllers();
 app.MapHub<TicketHub>("/hubs/tickets", options => options.CloseOnAuthenticationExpiration = true);
 

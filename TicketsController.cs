@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -10,6 +11,17 @@ namespace SupportDesk;
 public sealed record CreateTicket(
     [Required, StringLength(120, MinimumLength = 5)] string Title,
     [Required, StringLength(4000, MinimumLength = 12)] string Description);
+
+public sealed class CreateTicketForm
+{
+    [Required, StringLength(120, MinimumLength = 5)]
+    public string Title { get; init; } = "";
+
+    [Required, StringLength(4000, MinimumLength = 12)]
+    public string Description { get; init; } = "";
+
+    public List<IFormFile> Evidence { get; init; } = [];
+}
 
 public sealed record UpdateTicket(
     [property: JsonRequired] Guid Revision,
@@ -27,11 +39,12 @@ public sealed record TicketPage(IReadOnlyList<TicketRow> Items, int Total, int P
 public sealed record TicketCounts(int Total, int Open, int InProgress, int Resolved);
 public sealed record AgentView(int Id, string Name);
 public sealed record ActivityView(string Actor, string Message, DateTime At);
+public sealed record EvidenceView(int Id, string FileName, string ContentType, int SizeBytes);
 public sealed record SuggestionView(TicketCategory Category, TicketPriority Priority, string Summary, TriageSource Source);
 public sealed record TicketDetail(int Id, string Title, string Description, TicketStatus Status,
     TicketCategory Category, TicketPriority Priority, string Employee, int? AssigneeId, string? Assignee,
     TriageStatus TriageStatus, SuggestionView? Suggestion, DateTime CreatedAt, DateTime UpdatedAt,
-    Guid Revision, IReadOnlyList<ActivityView> Activity);
+    Guid Revision, IReadOnlyList<ActivityView> Activity, IReadOnlyList<EvidenceView> Evidence);
 
 [Authorize]
 [ApiController]
@@ -91,27 +104,71 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
     [HttpGet("{id:int}")]
     public async Task<ActionResult<TicketDetail>> Get(int id, CancellationToken ct)
     {
-        var detail = await ReadDetail(VisibleTickets(), id, User.IsInRole(Roles.Agent), ct);
+        var detail = await ReadDetail(id, ct);
         if (detail is null) return NotFound();
         return detail;
     }
 
     [HttpPost]
-    public async Task<ActionResult<TicketDetail>> Create(CreateTicket input, CancellationToken ct)
+    [Consumes("application/json")]
+    [RequestSizeLimit(32 * 1024)]
+    public Task<ActionResult<TicketDetail>> Create(CreateTicket input, CancellationToken ct) =>
+        CreateCore(input.Title, input.Description, [], ct);
+
+    [HttpPost]
+    [Consumes("multipart/form-data")]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(EvidenceLimits.UploadPolicy)]
+    [RequestSizeLimit(EvidenceLimits.MaxRequestBytes)]
+    [RequestFormLimits(MultipartBodyLengthLimit = EvidenceLimits.MaxRequestBytes, ValueLengthLimit = 16000, ValueCountLimit = 8)]
+    public Task<ActionResult<TicketDetail>> CreateWithEvidence([FromForm] CreateTicketForm input, CancellationToken ct) =>
+        CreateCore(input.Title, input.Description, input.Evidence, ct);
+
+    [HttpGet("{id:int}/evidence/{evidenceId:int}")]
+    [EnableRateLimiting(EvidenceLimits.ReadPolicy)]
+    public async Task<IActionResult> GetEvidence(int id, int evidenceId, [FromQuery] bool download, CancellationToken ct)
     {
-        var title = input.Title.Trim();
-        var description = input.Description.Trim();
+        var evidence = await VisibleTickets().Where(ticket => ticket.Id == id).SelectMany(ticket => ticket.Evidence)
+            .Where(item => item.Id == evidenceId)
+            .Select(item => new { item.Content, item.ContentType, item.FileName }).SingleOrDefaultAsync(ct);
+        if (evidence is null) return NotFound();
+        return download ? File(evidence.Content, evidence.ContentType, evidence.FileName) :
+            File(evidence.Content, evidence.ContentType);
+    }
+
+    private async Task<ActionResult<TicketDetail>> CreateCore(string title, string description,
+        IReadOnlyList<IFormFile> evidence, CancellationToken ct)
+    {
+        title = title.Trim();
+        description = description.Trim();
         if (title.Length < 5 || description.Length < 12)
         {
             return Problem(statusCode: 400, title: "Enter a title of at least 5 characters and a description of at least 12 characters.");
         }
 
+        if (evidence.Count > EvidenceLimits.MaxFiles)
+        {
+            return Problem(statusCode: 400, title: "Attach at most three screenshots to a ticket.");
+        }
+
         var ticket = new Ticket { Title = title, Description = description, EmployeeId = User.UserId() };
+        try
+        {
+            foreach (var file in evidence)
+            {
+                ticket.Evidence.Add(await EvidenceLimits.ReadImageAsync(file, ct));
+            }
+        }
+        catch (EvidenceException exception)
+        {
+            return Problem(statusCode: 400, title: exception.Message);
+        }
+
         if (triage.Value.Mode == "Manual") ticket.TriageStatus = TriageStatus.ManualReview;
         ticket.Activity.Add(new TicketActivity { Actor = User.Identity!.Name!, Message = "Submitted the ticket." });
         db.Tickets.Add(ticket);
         await db.SaveChangesAsync(ct);
-        var detail = await ReadDetail(VisibleTickets(), ticket.Id, User.IsInRole(Roles.Agent), ct);
+        var detail = await ReadDetail(ticket.Id, ct);
         await events.ChangedAsync(ticket);
         return CreatedAtAction(nameof(Get), new { id = ticket.Id }, detail);
     }
@@ -142,7 +199,7 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
             changes.Add(assignee is null ? "Unassigned" : $"Assigned to {assignee.Name}");
         }
 
-        if (changes.Count == 0) return (await ReadDetail(VisibleTickets(), id, true, ct))!;
+        if (changes.Count == 0) return (await ReadDetail(id, ct))!;
         ticket.Status = input.Status;
         ticket.Priority = input.Priority;
         ticket.Category = input.Category;
@@ -171,7 +228,7 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
     {
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException) { return Stale(); }
-        var detail = await ReadDetail(VisibleTickets(), ticket.Id, true, ct);
+        var detail = await ReadDetail(ticket.Id, ct);
         await events.ChangedAsync(ticket);
         return detail!;
     }
@@ -187,18 +244,21 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
 
     private static string Display(TicketStatus status) => status == TicketStatus.InProgress ? "In progress" : status.ToString();
 
-    private static async Task<TicketDetail?> ReadDetail(IQueryable<Ticket> query, int id, bool agent, CancellationToken ct)
+    private async Task<TicketDetail?> ReadDetail(int id, CancellationToken ct)
     {
-        var ticket = await query.Include(item => item.Employee).Include(item => item.Assignee)
+        var ticket = await VisibleTickets().Include(item => item.Employee).Include(item => item.Assignee)
             .Include(item => item.Activity).SingleOrDefaultAsync(item => item.Id == id, ct);
         if (ticket is null) return null;
-        var suggestion = agent && ticket.SuggestedCategory is TicketCategory category &&
+        var evidence = await db.Evidence.AsNoTracking().Where(item => item.TicketId == id).OrderBy(item => item.Id)
+            .Select(item => new EvidenceView(item.Id, item.FileName, item.ContentType, item.SizeBytes)).ToListAsync(ct);
+        var suggestion = User.IsInRole(Roles.Agent) && ticket.SuggestedCategory is TicketCategory category &&
             ticket.SuggestedPriority is TicketPriority priority && ticket.TriageSource is TriageSource source
             ? new SuggestionView(category, priority, ticket.SuggestedSummary!, source)
             : null;
         return new TicketDetail(ticket.Id, ticket.Title, ticket.Description, ticket.Status, ticket.Category,
             ticket.Priority, ticket.Employee.Name, ticket.AssigneeId, ticket.Assignee?.Name, ticket.TriageStatus,
             suggestion, ticket.CreatedAt, ticket.UpdatedAt, ticket.Revision, ticket.Activity
-                .OrderByDescending(item => item.Id).Select(item => new ActivityView(item.Actor, item.Message, item.At)).ToList());
+                .OrderByDescending(item => item.Id).Select(item => new ActivityView(item.Actor, item.Message, item.At)).ToList(),
+            evidence);
     }
 }

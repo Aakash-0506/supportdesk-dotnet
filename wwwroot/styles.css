@@ -125,6 +125,14 @@ dialog::backdrop { background: #10251db3; }
 .triage-panel button { margin-top: .6rem; }
 .edit-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; margin-block: .85rem; }
 .field { display: grid; gap: .32rem; }
+.field-help { font-size: .82rem; }
+.selected-evidence { margin: 0; padding-inline-start: 1.25rem; font-size: .84rem; overflow-wrap: anywhere; }
+.clear-evidence { justify-self: start; }
+.evidence-section { border-top: 1px solid var(--line); padding-top: .8rem; margin-block: .85rem; }
+.evidence-list { list-style: none; padding: 0; margin: .48rem 0 0; }
+.evidence-list li { display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding-block: .32rem; font-size: .84rem; }
+.evidence-list a { color: #19563d; overflow-wrap: anywhere; }
+.evidence-list small { color: var(--muted); white-space: nowrap; }
 .edit-form > .actions { grid-column: 1 / -1; }
 .activity { border-top: 1px solid var(--line); padding-top: .8rem; margin-top: 1rem; }
 .activity ol { margin: .55rem 0 0; padding-inline-start: 1.2rem; }

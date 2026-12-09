@@ -46,6 +46,7 @@ public sealed class Ticket
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     public Guid Revision { get; set; } = Guid.NewGuid();
     public List<TicketActivity> Activity { get; set; } = [];
+    public List<TicketEvidence> Evidence { get; set; } = [];
 }
 
 public sealed class TicketActivity
@@ -57,10 +58,21 @@ public sealed class TicketActivity
     public DateTime At { get; set; } = DateTime.UtcNow;
 }
 
+public sealed class TicketEvidence
+{
+    public int Id { get; set; }
+    public int TicketId { get; set; }
+    public required string FileName { get; set; }
+    public required string ContentType { get; set; }
+    public required byte[] Content { get; set; }
+    public int SizeBytes { get; set; }
+}
+
 public sealed class DeskDb(DbContextOptions<DeskDb> options) : DbContext(options)
 {
     public DbSet<DeskUser> Users => Set<DeskUser>();
     public DbSet<Ticket> Tickets => Set<Ticket>();
+    public DbSet<TicketEvidence> Evidence => Set<TicketEvidence>();
 
     protected override void ConfigureConventions(ModelConfigurationBuilder configuration) =>
         configuration.Properties<DateTime>().HaveConversion<UtcDateTimeConverter>();
@@ -90,6 +102,12 @@ public sealed class DeskDb(DbContextOptions<DeskDb> options) : DbContext(options
         var activity = modelBuilder.Entity<TicketActivity>();
         activity.Property(item => item.Actor).HasMaxLength(80);
         activity.Property(item => item.Message).HasMaxLength(350);
+
+        var evidence = modelBuilder.Entity<TicketEvidence>();
+        evidence.ToTable("TicketEvidence", "dbo");
+        evidence.Property(item => item.FileName).HasMaxLength(100);
+        evidence.Property(item => item.ContentType).HasMaxLength(40);
+        ticket.HasMany(item => item.Evidence).WithOne().HasForeignKey(item => item.TicketId);
     }
 }
 
@@ -102,6 +120,7 @@ public static class DemoData
     {
         var db = services.GetRequiredService<DeskDb>();
         await db.Database.EnsureCreatedAsync();
+        await EnsureEvidenceTableAsync(db);
         if (await db.Users.AnyAsync()) return;
 
         var hasher = services.GetRequiredService<IPasswordHasher<DeskUser>>();
@@ -127,6 +146,34 @@ public static class DemoData
             user.PasswordHash = hasher.HashPassword(user, "SupportDesk!123");
             return user;
         }
+    }
+
+    private static async Task EnsureEvidenceTableAsync(DeskDb db)
+    {
+        // Databases initialized by the first release already contain the ticket tables.
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        await db.Database.ExecuteSqlRawAsync("""
+            DECLARE @lockResult int;
+            EXEC @lockResult = sys.sp_getapplock @Resource = N'SupportDesk.Schema',
+                @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 10000;
+            IF @lockResult < 0 THROW 50001, 'Could not lock the SupportDesk schema.', 1;
+
+            IF OBJECT_ID(N'dbo.TicketEvidence', N'U') IS NULL
+            BEGIN
+                CREATE TABLE dbo.TicketEvidence (
+                    Id int IDENTITY NOT NULL CONSTRAINT PK_TicketEvidence PRIMARY KEY,
+                    TicketId int NOT NULL,
+                    FileName nvarchar(100) NOT NULL,
+                    ContentType nvarchar(40) NOT NULL,
+                    Content varbinary(max) NOT NULL,
+                    SizeBytes int NOT NULL,
+                    CONSTRAINT FK_TicketEvidence_Tickets_TicketId
+                        FOREIGN KEY (TicketId) REFERENCES dbo.Tickets (Id) ON DELETE CASCADE
+                );
+                CREATE INDEX IX_TicketEvidence_TicketId ON dbo.TicketEvidence (TicketId);
+            END
+            """);
+        await transaction.CommitAsync();
     }
 
     private static Ticket Sample(string title, string description, DeskUser owner, DeskUser? assignee,

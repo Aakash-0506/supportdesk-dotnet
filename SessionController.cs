@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Security.Claims;
+using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
@@ -44,6 +45,11 @@ public sealed class SessionController(DeskDb db, IPasswordHasher<DeskUser> hashe
     [HttpGet]
     public SessionView Current() => new(User.UserId(), User.Identity!.Name!,
         User.IsInRole(Roles.Agent) ? Roles.Agent : Roles.Employee, triage.Value.Mode != "Manual");
+
+    [Authorize]
+    [HttpGet("antiforgery")]
+    public IActionResult FormToken([FromServices] IAntiforgery antiforgery) =>
+        Ok(new { token = antiforgery.GetAndStoreTokens(HttpContext).RequestToken });
 
     [Authorize]
     [HttpDelete]

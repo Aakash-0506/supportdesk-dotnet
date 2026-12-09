@@ -113,7 +113,13 @@ public sealed class TriageWorker(IServiceScopeFactory scopes, ILogger<TriageWork
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
-            try { await ProcessNextAsync(stoppingToken); }
+            try
+            {
+                for (var index = 0; index < 16; index++)
+                {
+                    if (!await ProcessNextAsync(stoppingToken)) break;
+                }
+            }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             catch (DbUpdateConcurrencyException)
             {
@@ -127,14 +133,14 @@ public sealed class TriageWorker(IServiceScopeFactory scopes, ILogger<TriageWork
         }
     }
 
-    private async Task ProcessNextAsync(CancellationToken ct)
+    private async Task<bool> ProcessNextAsync(CancellationToken ct)
     {
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DeskDb>();
         var pending = await db.Tickets.AsNoTracking().Where(ticket => ticket.TriageStatus == TriageStatus.Pending)
             .OrderBy(ticket => ticket.Id).Select(ticket => new { ticket.Id, ticket.Title, ticket.Description })
             .FirstOrDefaultAsync(ct);
-        if (pending is null) return;
+        if (pending is null) return false;
 
         var engine = scope.ServiceProvider.GetRequiredService<TriageEngine>();
         SuggestionView? suggestion = null;
@@ -147,7 +153,7 @@ public sealed class TriageWorker(IServiceScopeFactory scopes, ILogger<TriageWork
         }
 
         var ticket = await db.Tickets.FirstAsync(item => item.Id == pending.Id, ct);
-        if (ticket.TriageStatus != TriageStatus.Pending) return;
+        if (ticket.TriageStatus != TriageStatus.Pending) return true;
         ticket.TriageStatus = suggestion is null ? TriageStatus.ManualReview : TriageStatus.Suggested;
         ticket.SuggestedCategory = suggestion?.Category;
         ticket.SuggestedPriority = suggestion?.Priority;
@@ -162,5 +168,6 @@ public sealed class TriageWorker(IServiceScopeFactory scopes, ILogger<TriageWork
         });
         await db.SaveChangesAsync(ct);
         await scope.ServiceProvider.GetRequiredService<TicketEvents>().ChangedAsync(ticket);
+        return true;
     }
 }

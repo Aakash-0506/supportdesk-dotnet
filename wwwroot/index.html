@@ -93,6 +93,13 @@
     <form id="create-form" class="stack">
       <label>Title<input name="title" required minlength="5" maxlength="120" placeholder="Example: VPN disconnects during calls"></label>
       <label>Description<textarea name="description" required minlength="12" maxlength="4000" rows="5" placeholder="What happened, and when did it start?"></textarea></label>
+      <div class="field">
+        <label for="ticket-evidence">Screenshots (optional)</label>
+        <input id="ticket-evidence" type="file" name="evidence" accept="image/png,image/jpeg,.png,.jpg,.jpeg" multiple aria-describedby="evidence-help">
+        <p class="muted field-help" id="evidence-help">Up to 3 PNG or JPEG files, 2 MB each. The support team can view them with your ticket.</p>
+        <ul id="selected-evidence" class="selected-evidence" hidden></ul>
+        <button type="button" id="clear-evidence" class="secondary clear-evidence" hidden>Clear screenshots</button>
+      </div>
       <p id="create-message" class="notice" role="status" hidden></p>
       <div class="actions"><button type="submit" class="primary">Submit ticket</button><button type="button" class="secondary" data-close="create-dialog">Cancel</button></div>
     </form>
@@ -103,6 +110,10 @@
     <p id="detail-meta" class="muted"></p>
     <div id="detail-badges" class="actions"></div>
     <p id="detail-description" class="description"></p>
+    <section id="ticket-evidence-section" class="evidence-section" aria-labelledby="evidence-heading" hidden>
+      <h3 id="evidence-heading">Screenshots</h3>
+      <ul id="ticket-evidence-list" class="evidence-list"></ul>
+    </section>
     <p id="detail-message" class="notice" role="status" hidden></p>
     <button type="button" id="reload-detail" class="secondary" hidden>Reload ticket</button>
     <section id="triage-panel" class="triage-panel" hidden>

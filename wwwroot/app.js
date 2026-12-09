@@ -1,6 +1,7 @@
 const el = (id) => document.getElementById(id);
 const loginForm = el('login-form');
 const createForm = el('create-form');
+const screenshotInput = el('ticket-evidence');
 const editForm = el('edit-form');
 const detailDialog = el('detail-dialog');
 const state = { user: null, page: 1, detail: null, saving: false, dirty: false };
@@ -29,9 +30,12 @@ function message(id, value = '') {
     el(id).hidden = !value;
 }
 
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, formToken) {
     const options = { method, cache: 'no-store' };
-    if (body !== undefined) {
+    if (body instanceof FormData) {
+        options.headers = { 'X-CSRF-Token': formToken };
+        options.body = body;
+    } else if (body !== undefined) {
         options.headers = { 'Content-Type': 'application/json' };
         options.body = JSON.stringify(body);
     }
@@ -39,7 +43,8 @@ async function api(path, method = 'GET', body) {
     if (!response.ok) {
         const problem = await response.json().catch(() => null);
         const validation = problem?.errors && Object.values(problem.errors).flat().join(' ');
-        const error = new Error(validation || problem?.title || `Request failed (${response.status}).`);
+        const title = response.status === 413 ? 'The upload is too large. Choose smaller screenshots.' : problem?.title;
+        const error = new Error(validation || title || `Request failed (${response.status}).`);
         error.status = response.status;
         throw error;
     }
@@ -143,6 +148,7 @@ function renderDetail(ticket) {
     el('detail-title').textContent = ticket.title;
     el('detail-meta').textContent = `${ticket.employee} · ${dateFormat.format(new Date(ticket.createdAt))} · ${ticket.assignee || 'Unassigned'}`;
     el('detail-description').textContent = ticket.description;
+    renderEvidence(ticket);
     el('detail-badges').replaceChildren(badge(ticket.status), badge(ticket.priority), badge(ticket.category));
     el('activity-list').replaceChildren(...ticket.activity.map(entry => {
         const row = textElement('li', `${entry.actor} · ${entry.message}`);
@@ -162,6 +168,21 @@ function renderDetail(ticket) {
         editForm.elements.assigneeId.value = ticket.assigneeId ?? '';
         renderTriage(ticket);
     }
+}
+
+function renderEvidence(ticket) {
+    const evidence = ticket.evidence ?? [];
+    el('ticket-evidence-section').hidden = evidence.length === 0;
+    el('ticket-evidence-list').replaceChildren(...evidence.map(file => {
+        const item = document.createElement('li');
+        const link = textElement('a', file.fileName);
+        link.href = `/api/tickets/${ticket.id}/evidence/${file.id}`;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.setAttribute('aria-label', `View ${file.fileName} in a new tab`);
+        item.append(link, textElement('small', `${Math.max(1, Math.ceil(file.sizeBytes / 1024))} KB`));
+        return item;
+    }));
 }
 
 function renderTriage(ticket) {
@@ -193,15 +214,24 @@ async function startLiveUpdates() {
     }
     const connection = new signalR.HubConnectionBuilder().withUrl('/hubs/tickets')
         .withAutomaticReconnect([0, 2000, 5000, 10000]).build();
+    let refreshTimer;
+    let changedDetailId;
     connection.on('TicketChanged', (id) => {
-        refreshList();
-        if (state.detail?.id !== id || !detailDialog.open || state.saving) return;
-        if (state.dirty) {
-            message('detail-message', 'This ticket has a new update. Reload it before saving your changes.');
-            el('reload-detail').hidden = false;
-            return;
-        }
-        openTicket(id);
+        if (state.detail?.id === id) changedDetailId = id;
+        if (refreshTimer) return;
+        refreshTimer = setTimeout(() => {
+            refreshTimer = undefined;
+            const detailId = changedDetailId;
+            changedDetailId = undefined;
+            refreshList();
+            if (!detailId || state.detail?.id !== detailId || !detailDialog.open || state.saving) return;
+            if (state.dirty) {
+                message('detail-message', 'This ticket has a new update. Reload it before saving your changes.');
+                el('reload-detail').hidden = false;
+                return;
+            }
+            openTicket(detailId);
+        }, 200);
     });
     connection.onreconnecting(() => setLive('Reconnecting'));
     connection.onreconnected(() => {
@@ -284,16 +314,47 @@ document.querySelectorAll('.stat').forEach(button => button.addEventListener('cl
 }));
 el('create-open').addEventListener('click', () => {
     createForm.reset();
+    updateScreenshotSelection();
     message('create-message');
     el('create-dialog').showModal();
 });
+
+function updateScreenshotSelection() {
+    const files = [...screenshotInput.files];
+    el('selected-evidence').replaceChildren(...files.map(file => textElement('li', file.name)));
+    el('selected-evidence').hidden = files.length === 0;
+    el('clear-evidence').hidden = files.length === 0;
+}
+
+screenshotInput.addEventListener('change', () => {
+    updateScreenshotSelection();
+    message('create-message');
+});
+el('clear-evidence').addEventListener('click', () => {
+    screenshotInput.value = '';
+    updateScreenshotSelection();
+    message('create-message');
+});
+
 createForm.addEventListener('submit', async event => {
     event.preventDefault();
     const submit = createForm.querySelector('button[type="submit"]');
     submit.disabled = true;
     message('create-message');
     try {
-        const ticket = await api('/tickets', 'POST', Object.fromEntries(new FormData(createForm)));
+        const files = [...screenshotInput.files];
+        if (files.length > 3) throw new Error('Attach at most three screenshots.');
+        if (files.some(file => file.size === 0 || file.size > 2 * 1024 * 1024)) {
+            throw new Error('Each screenshot must be non-empty and no larger than 2 MB.');
+        }
+        const form = new FormData(createForm);
+        let ticket;
+        if (files.length) {
+            const { token } = await api('/session/antiforgery');
+            ticket = await api('/tickets', 'POST', form, token);
+        } else {
+            ticket = await api('/tickets', 'POST', { title: form.get('title'), description: form.get('description') });
+        }
         el('create-dialog').close();
         await openTicket(ticket.id);
         refreshList();
