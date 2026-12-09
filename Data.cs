@@ -9,11 +9,13 @@ public enum TicketCategory { Access, Hardware, Network, Software, Other }
 public enum TicketPriority { Low, Normal, High, Urgent }
 public enum TriageStatus { Pending, Suggested, ManualReview }
 public enum TriageSource { Demo, Ai }
+public enum SuggestionDecision { Accepted, Overridden }
 
 public static class Roles
 {
     public const string Employee = "Employee";
     public const string Agent = "Agent";
+    public const string Admin = "Admin";
 }
 
 public sealed class DeskUser
@@ -23,6 +25,10 @@ public sealed class DeskUser
     public required string Name { get; set; }
     public required string Role { get; set; }
     public string PasswordHash { get; set; } = "";
+    public bool IsDemo { get; set; }
+    public Guid SessionVersion { get; set; } = Guid.NewGuid();
+    public string? ResetTokenHash { get; set; }
+    public DateTime? ResetExpiresAt { get; set; }
 }
 
 public sealed class Ticket
@@ -42,11 +48,15 @@ public sealed class Ticket
     public TicketPriority? SuggestedPriority { get; set; }
     public string? SuggestedSummary { get; set; }
     public TriageSource? TriageSource { get; set; }
+    public SuggestionDecision? SuggestionDecision { get; set; }
+    public DateTime? FirstResponseAt { get; set; }
+    public DateTime? ResolvedAt { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     public Guid Revision { get; set; } = Guid.NewGuid();
     public List<TicketActivity> Activity { get; set; } = [];
     public List<TicketEvidence> Evidence { get; set; } = [];
+    public List<TicketComment> Comments { get; set; } = [];
 }
 
 public sealed class TicketActivity
@@ -68,11 +78,22 @@ public sealed class TicketEvidence
     public int SizeBytes { get; set; }
 }
 
+public sealed class TicketComment
+{
+    public int Id { get; set; }
+    public int TicketId { get; set; }
+    public required string Author { get; set; }
+    public required string Body { get; set; }
+    public bool IsInternalNote { get; set; }
+    public DateTime At { get; set; } = DateTime.UtcNow;
+}
+
 public sealed class DeskDb(DbContextOptions<DeskDb> options) : DbContext(options)
 {
     public DbSet<DeskUser> Users => Set<DeskUser>();
     public DbSet<Ticket> Tickets => Set<Ticket>();
     public DbSet<TicketEvidence> Evidence => Set<TicketEvidence>();
+    public DbSet<TicketComment> Comments => Set<TicketComment>();
 
     protected override void ConfigureConventions(ModelConfigurationBuilder configuration) =>
         configuration.Properties<DateTime>().HaveConversion<UtcDateTimeConverter>();
@@ -85,6 +106,8 @@ public sealed class DeskDb(DbContextOptions<DeskDb> options) : DbContext(options
         user.Property(item => item.Name).HasMaxLength(80);
         user.Property(item => item.Role).HasMaxLength(20);
         user.Property(item => item.PasswordHash).HasMaxLength(300);
+        user.Property(item => item.ResetTokenHash).HasMaxLength(64);
+        user.Property(item => item.SessionVersion).IsConcurrencyToken();
 
         var ticket = modelBuilder.Entity<Ticket>();
         ticket.Property(item => item.Title).HasMaxLength(120);
@@ -98,6 +121,7 @@ public sealed class DeskDb(DbContextOptions<DeskDb> options) : DbContext(options
         ticket.HasIndex(item => new { item.EmployeeId, item.UpdatedAt });
         ticket.HasIndex(item => new { item.Status, item.UpdatedAt });
         ticket.HasIndex(item => new { item.TriageStatus, item.Id });
+        ticket.HasIndex(item => new { item.AssigneeId, item.UpdatedAt });
 
         var activity = modelBuilder.Entity<TicketActivity>();
         activity.Property(item => item.Actor).HasMaxLength(80);
@@ -108,20 +132,28 @@ public sealed class DeskDb(DbContextOptions<DeskDb> options) : DbContext(options
         evidence.Property(item => item.FileName).HasMaxLength(100);
         evidence.Property(item => item.ContentType).HasMaxLength(40);
         ticket.HasMany(item => item.Evidence).WithOne().HasForeignKey(item => item.TicketId);
+
+        var comment = modelBuilder.Entity<TicketComment>();
+        comment.ToTable("TicketComments");
+        comment.Property(item => item.Author).HasMaxLength(80);
+        comment.Property(item => item.Body).HasMaxLength(2000);
+        ticket.HasMany(item => item.Comments).WithOne().HasForeignKey(item => item.TicketId);
     }
 }
 
 public sealed class UtcDateTimeConverter() : ValueConverter<DateTime, DateTime>(
-    value => value, value => DateTime.SpecifyKind(value, DateTimeKind.Utc));
+    value => value.Kind == DateTimeKind.Local ? value.ToUniversalTime() : DateTime.SpecifyKind(value, DateTimeKind.Utc),
+    value => DateTime.SpecifyKind(value, DateTimeKind.Utc));
 
 public static class DemoData
 {
     public static async Task InitializeAsync(IServiceProvider services)
     {
         var db = services.GetRequiredService<DeskDb>();
-        await db.Database.EnsureCreatedAsync();
-        await EnsureEvidenceTableAsync(db);
-        if (await db.Users.AnyAsync()) return;
+        await DeskSchema.InitializeAsync(db);
+        var settings = services.GetRequiredService<DeskSettings>();
+        await AccountAdministration.BootstrapAsync(services, db);
+        if (!settings.DemoEnabled || await db.Users.AnyAsync(user => user.IsDemo)) return;
 
         var hasher = services.GetRequiredService<IPasswordHasher<DeskUser>>();
         var employee = User("employee@supportdesk.local", "Aarav Mehta", Roles.Employee);
@@ -142,38 +174,10 @@ public static class DemoData
 
         DeskUser User(string email, string name, string role)
         {
-            var user = new DeskUser { Email = email, Name = name, Role = role };
+            var user = new DeskUser { Email = email, Name = name, Role = role, IsDemo = true };
             user.PasswordHash = hasher.HashPassword(user, "SupportDesk!123");
             return user;
         }
-    }
-
-    private static async Task EnsureEvidenceTableAsync(DeskDb db)
-    {
-        // Databases initialized by the first release already contain the ticket tables.
-        await using var transaction = await db.Database.BeginTransactionAsync();
-        await db.Database.ExecuteSqlRawAsync("""
-            DECLARE @lockResult int;
-            EXEC @lockResult = sys.sp_getapplock @Resource = N'SupportDesk.Schema',
-                @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 10000;
-            IF @lockResult < 0 THROW 50001, 'Could not lock the SupportDesk schema.', 1;
-
-            IF OBJECT_ID(N'dbo.TicketEvidence', N'U') IS NULL
-            BEGIN
-                CREATE TABLE dbo.TicketEvidence (
-                    Id int IDENTITY NOT NULL CONSTRAINT PK_TicketEvidence PRIMARY KEY,
-                    TicketId int NOT NULL,
-                    FileName nvarchar(100) NOT NULL,
-                    ContentType nvarchar(40) NOT NULL,
-                    Content varbinary(max) NOT NULL,
-                    SizeBytes int NOT NULL,
-                    CONSTRAINT FK_TicketEvidence_Tickets_TicketId
-                        FOREIGN KEY (TicketId) REFERENCES dbo.Tickets (Id) ON DELETE CASCADE
-                );
-                CREATE INDEX IX_TicketEvidence_TicketId ON dbo.TicketEvidence (TicketId);
-            END
-            """);
-        await transaction.CommitAsync();
     }
 
     private static Ticket Sample(string title, string description, DeskUser owner, DeskUser? assignee,
@@ -183,7 +187,10 @@ public static class DemoData
         return new Ticket
         {
             Title = title, Description = description, Employee = owner, Assignee = assignee,
-            Status = status, Category = category, Priority = priority, TriageStatus = TriageStatus.ManualReview,
+            Status = status, Category = category, Priority = priority, TriageStatus = TriageStatus.Suggested,
+            SuggestedCategory = category, SuggestedPriority = priority, SuggestedSummary = title, TriageSource = TriageSource.Demo,
+            FirstResponseAt = status == TicketStatus.Open ? null : at.AddMinutes(1),
+            ResolvedAt = status == TicketStatus.Resolved ? at.AddMinutes(20) : null,
             CreatedAt = at, UpdatedAt = at,
             Activity = [new TicketActivity { Actor = owner.Name, Message = "Submitted the ticket.", At = at }]
         };

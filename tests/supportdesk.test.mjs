@@ -132,7 +132,8 @@ test('SupportDesk ticket evidence, authorisation, triage, and local load', async
             method: 'POST', json: { title: `${marker} text-only`, description }
         }), 201);
         assert.deepEqual(ordinary.evidence, []);
-        const files = [imageFile, { ...imageFile, name: 'vpn-settings.png' }, { ...imageFile, name: 'vpn-status.png' }];
+        const files = [imageFile, { ...imageFile, name: 'vpn-settings.png' },
+            { name: 'vpn-status.log', content: Buffer.from('VPN connection lost\n') }];
         ticket = await readJson(await employee.upload(`${marker} screenshot`, files, csrf), 201);
         assert.equal(ticket.evidence.length, 3);
         assert.equal(ticket.evidence[0].fileName, 'vpn-error.png');
@@ -142,6 +143,11 @@ test('SupportDesk ticket evidence, authorisation, triage, and local load', async
         evidenceRoute = `/tickets/${ticket.id}/evidence/${ticket.evidence[0].id}`;
         const saved = await readJson(await employee.request(`/tickets/${ticket.id}`), 200);
         assert.deepEqual(saved.evidence, ticket.evidence);
+        const log = saved.evidence.find(file => file.fileName === 'vpn-status.log');
+        assert.equal(log?.contentType, 'text/plain; charset=utf-8');
+        const logResponse = await employee.request(`/tickets/${ticket.id}/evidence/${log.id}`);
+        assert.equal(logResponse.status, 200);
+        assert.equal(await logResponse.text(), 'VPN connection lost\n');
     });
     if (!ticket || !evidenceRoute) return;
 
@@ -181,6 +187,9 @@ test('SupportDesk ticket evidence, authorisation, triage, and local load', async
             name: 'incomplete.png', content: screenshot.subarray(0, 12)
         }], csrf), 400);
         await expectStatus(await employee.upload(`${prefix} count`, Array(4).fill(imageFile), csrf), 400);
+        await expectStatus(await employee.upload(`${prefix} binary log`, [{
+            name: 'binary.log', content: Buffer.from([0, 1, 255])
+        }], csrf), 400);
         await expectStatus(await employee.upload(`${prefix} size`, [{
             name: 'oversized.png', content: Buffer.alloc(2 * 1024 * 1024 + 1)
         }], csrf), 400);

@@ -2,7 +2,7 @@
 
 SupportDesk is a local IT helpdesk portfolio project built with C#, ASP.NET Core Web API, Entity Framework Core, SQL Server, and SignalR. Employees submit and track their own requests. Support agents can search the full queue, assign tickets, and review suggestions before changing the ticket category or priority.
 
-Employees can attach up to three PNG or JPEG screenshots per ticket, 2 MB each. SupportDesk validates and re-encodes them, then stores the image bytes and metadata in SQL Server. Ticket details list the files, and only the ticket owner or a support agent can open them. Startup adds the evidence table to an existing SupportDesk database and retains existing tickets.
+Employees can attach up to three files per ticket. PNG and JPEG screenshots can be up to 2 MB, and UTF-8 `.log` or `.txt` files can be up to 256 KB. SupportDesk re-encodes images to remove embedded metadata and stores attachments in SQL Server. Ticket owners and agents can open them. The conversation shows public replies to both parties and agent-only notes to agents.
 
 ## Run on Windows in VS Code
 
@@ -24,6 +24,30 @@ $env:ConnectionStrings__SqlServer='Server=(localdb)\MSSQLLocalDB;Database=Suppor
 ### Demo accounts
 
 Click **Employee** or **Support agent** on the sign-in screen. To test account isolation, use `employee2@supportdesk.local` in a separate browser profile or private window. The second agent is `agent2@supportdesk.local`. All sample accounts use the password `SupportDesk!123`. The app binds to `127.0.0.1` for the local demo.
+
+### Run with Docker Compose
+
+From this directory, set an `MSSQL_SA_PASSWORD` environment variable with a SQL Server-compatible strong password and run `docker compose up --build`. SQL Server runs in a Linux amd64 container and keeps data in a named volume. The app publishes to `127.0.0.1:5129`. Set `SUPPORTDESK_PORT=5130` before running Compose if the Windows demo already occupies port 5129. Compose uses demo accounts and keeps the SQL port inside the container network.
+
+### Environment settings and account management
+
+| Setting | Purpose |
+| --- | --- |
+| `ASPNETCORE_URLS` | Set Kestrel's addresses. Without it the app uses `http://127.0.0.1:5129` or the configured `Port`. |
+| `AllowedHosts` | Set the accepted host names for a deployment, separated by semicolons. Defaults to localhost and 127.0.0.1. |
+| `ConnectionStrings__SqlServer` | Set the SQL Server connection string. |
+| `Demo__Enabled` | Enable seeded demo logins. Defaults to off when a URL is explicitly configured. |
+| `Cookies__RequireHttps` | Defaults to on with demo disabled. Use HTTPS for shared deployments. |
+| `Proxy__KnownAddress` | Trust forwarded protocol and client IP from this specific reverse proxy address. |
+| `Docs__Enabled` | Enable `/swagger` and `/openapi/v1.json`. Defaults to on in demo mode. |
+| `Accounts__AllowRegistration` | Allow self-service employee registration. Defaults to on in demo mode. |
+| `Admin__Email`, `Admin__Password` | Bootstrap the first administrator, with a password of at least 12 characters. |
+
+In Compose, set `SUPPORTDESK_ADMIN_EMAIL` and `SUPPORTDESK_ADMIN_PASSWORD` to initialize the administrator. Admins can provision employees and agents and issue a single-use reset code valid for 30 minutes. Share the code through a secure channel. The user enters it through **Use a reset code** on the sign-in screen. A successful reset invalidates earlier API sessions. Leave demo disabled in a shared deployment and supply HTTPS through Kestrel or a trusted proxy.
+
+### Database migrations
+
+Startup runs EF Core migrations. The upgrade recognizes the original SupportDesk tables and records the baseline before applying the new schema. Existing tickets and attachments remain in place. To scaffold future migrations, run `dotnet tool restore` and `dotnet ef migrations add MigrationName` from this directory. [EF Core migrations documentation](https://learn.microsoft.com/en-us/ef/core/managing-schemas/migrations/managing)
 
 ### Enable OpenAI triage
 
@@ -51,26 +75,39 @@ dotnet run --artifacts-path "$env:TEMP/SupportDeskPortfolio-artifacts"
 3. Watch the employee’s ticket update in the first window without refreshing. Resolve it as the agent and show the activity log. Sign in as the second employee to demonstrate that the first employee’s ticket is outside their account.
 4. Explain how the background worker reads pending rows from SQL Server and how a revision token protects simultaneous edits. Keep one app instance running for the local demo.
 
+Post a public reply and an agent-only note while both sessions are open. The first public agent reply completes the first-response SLA. The queue highlights approaching or missed deadlines and lets agents view their assignments, unassigned tickets, or tickets needing manual review. **Queue metrics** shows average recorded resolution time, counts by category, and the percentage of reviewed suggestions accepted by an agent.
+
+| Priority | First response | Resolution |
+| --- | --- | --- |
+| Urgent | 1 hour | 4 hours |
+| High | 4 hours | 12 hours |
+| Normal | 24 hours | 72 hours |
+| Low | 48 hours | 120 hours |
+
 ## API and data flow
 
 | Request | Operation | Access |
 | --- | --- | --- |
 | `POST /api/session` | Sign in with email and password | Demo accounts |
 | `GET`, `DELETE /api/session` | Read or end the current session | Signed in |
-| `GET /api/tickets` | List and filter by `q`, `status`, `priority`, `page`, and `pageSize` | Employees see their own, agents see all |
+| `GET /api/tickets` | List and filter by `q`, `status`, `priority`, `queue`, `sort`, `page`, and `pageSize`. Search supports ticket IDs and requester names. | Employees see their own, agents see all |
 | `GET /api/tickets/counts` | Count visible tickets by status | Signed in |
 | `GET /api/session/antiforgery` | Get a form token for multipart uploads | Signed in |
 | `POST /api/tickets` | Create a JSON ticket or upload multipart `title`, `description`, and optional `evidence` files with `X-CSRF-Token` | Signed in |
-| `GET /api/tickets/{id}` | Read ticket and activity | Owner or agent |
-| `GET /api/tickets/{id}/evidence/{evidenceId}` | Open a private screenshot. Add `?download=true` to save it. | Owner or agent |
+| `GET /api/tickets/{id}` | Read ticket, conversation, SLA deadlines, and activity | Owner or agent |
+| `POST /api/tickets/{id}/comments` | Post a public reply or an agent-only note | Owner or agent, notes are agent-only |
+| `GET /api/tickets/{id}/evidence/{evidenceId}` | Open a private attachment. Add `?download=true` to save it. | Owner or agent |
 | `PUT /api/tickets/{id}` | Update `status`, `category`, `priority`, and `assigneeId` with the current `revision` | Agent |
 | `GET /api/tickets/agents` | List valid assignees | Agent |
+| `GET /api/tickets/metrics` | Read resolution, category, and suggestion-review metrics | Agent |
 | `POST /api/tickets/{id}/triage/retry` | Retry manual review with the current `revision` | Agent |
 | `/hubs/tickets` | Receive the `TicketChanged` SignalR event | Owner and agents |
 
 The `Tickets` table stores the agent’s decisions separately from proposed category, priority, and summary. The background worker updates the persisted triage state, then SignalR sends the ticket ID to authorised clients. The dashboard fetches the latest data through the API. A stale save returns HTTP `409`, and a ticket outside an employee’s scope returns HTTP `404`. [Microsoft EF Core SQL Server provider](https://learn.microsoft.com/en-us/ef/core/providers/sql-server/) · [Microsoft SignalR JavaScript client](https://learn.microsoft.com/en-us/aspnet/core/signalr/javascript-client?view=aspnetcore-10.0)
 
 ## Run the verification suite
+
+Run the xUnit suite with `dotnet test SupportDesk.Tests/SupportDesk.Tests.csproj`. It uses an isolated test database provider and local HTTP fixtures for AI responses. GitHub Actions runs the .NET build, xUnit tests, and a Docker Compose startup check on pushes and pull requests. The separate Node suite below tests against SQL Server and performs bounded local load checks.
 
 Use Node.js 22.2 or newer. Start a second instance that uses a separate SQL Server database because the tests write synthetic tickets. In one PowerShell terminal:
 

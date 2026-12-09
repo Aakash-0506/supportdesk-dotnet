@@ -1,0 +1,7 @@
+.git
+.vs
+.env*
+**/bin
+**/obj
+SupportDesk.Tests
+tests

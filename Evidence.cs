@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using SkiaSharp;
 
@@ -7,6 +8,7 @@ public static class EvidenceLimits
 {
     public const int MaxFiles = 3;
     public const int MaxFileBytes = 2 * 1024 * 1024;
+    public const int MaxLogBytes = 256 * 1024;
     public const int MaxRequestBytes = MaxFiles * MaxFileBytes + 64 * 1024;
     public const string UploadPolicy = "ScreenshotUpload";
     public const string ReadPolicy = "ScreenshotRead";
@@ -14,16 +16,23 @@ public static class EvidenceLimits
     private const int MaxEdge = 4096;
     private const int MaxPixels = 12_000_000;
 
-    public static async Task<TicketEvidence> ReadImageAsync(IFormFile file, CancellationToken ct)
+    public static async Task<TicketEvidence> ReadAsync(IFormFile file, CancellationToken ct)
     {
         if (file.Length is <= 0 or > MaxFileBytes)
         {
-            throw new EvidenceException("Each screenshot must be between 1 byte and 2 MB.");
+            throw new EvidenceException("Each attachment must be non-empty and no larger than 2 MB.");
         }
+
+        var name = Path.GetFileName(file.FileName.Replace('\\', '/'));
+        var extension = Path.GetExtension(name).ToLowerInvariant();
+        var isLog = extension is ".log" or ".txt";
+        if (isLog && file.Length > MaxLogBytes)
+            throw new EvidenceException("Text logs must be 256 KB or smaller.");
 
         using var buffer = new MemoryStream((int)file.Length);
         await file.CopyToAsync(buffer, ct);
         var bytes = buffer.GetBuffer().AsSpan(0, (int)buffer.Length);
+        if (isLog) return ReadLog(name, extension, bytes);
         var format = GetFormat(bytes);
         if (format is null)
         {
@@ -64,17 +73,31 @@ public static class EvidenceLimits
         }
 
         var jpeg = format == SKEncodedImageFormat.Jpeg;
-        var filename = Path.GetFileNameWithoutExtension(file.FileName.Replace('\\', '/'));
-        var safeName = Regex.Replace(filename, @"[^\p{L}\p{N} ._-]", "_").Trim(' ', '.');
-        if (safeName.Length > 72) safeName = safeName[..72];
-        if (safeName.Length == 0) safeName = "screenshot";
         return new TicketEvidence
         {
-            FileName = safeName + (jpeg ? ".jpg" : ".png"),
+            FileName = SafeName(name, "screenshot") + (jpeg ? ".jpg" : ".png"),
             ContentType = jpeg ? "image/jpeg" : "image/png",
             SizeBytes = (int)cleaned.Size,
             Content = cleaned.ToArray()
         };
+    }
+
+    private static TicketEvidence ReadLog(string name, string extension, ReadOnlySpan<byte> bytes)
+    {
+        string text;
+        try { text = new UTF8Encoding(false, true).GetString(bytes).TrimStart('\ufeff'); }
+        catch (DecoderFallbackException) { throw new EvidenceException("Upload a plain UTF-8 text log."); }
+        if (string.IsNullOrWhiteSpace(text) || text.Any(character => char.IsControl(character) && character is not ('\t' or '\n' or '\r')))
+            throw new EvidenceException("Upload a plain UTF-8 text log.");
+        var content = Encoding.UTF8.GetBytes(text);
+        return new TicketEvidence { FileName = SafeName(name, "log") + extension,
+            ContentType = "text/plain; charset=utf-8", Content = content, SizeBytes = content.Length };
+    }
+
+    private static string SafeName(string fileName, string fallback)
+    {
+        var name = Regex.Replace(Path.GetFileNameWithoutExtension(fileName), @"[^\p{L}\p{N} ._-]", "_").Trim(' ', '.');
+        return name.Length == 0 ? fallback : name[..Math.Min(72, name.Length)];
     }
 
     private static SKEncodedImageFormat? GetFormat(ReadOnlySpan<byte> bytes)

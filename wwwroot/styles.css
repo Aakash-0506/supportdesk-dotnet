@@ -133,6 +133,23 @@ dialog::backdrop { background: #10251db3; }
 .evidence-list li { display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding-block: .32rem; font-size: .84rem; }
 .evidence-list a { color: #19563d; overflow-wrap: anywhere; }
 .evidence-list small { color: var(--muted); white-space: nowrap; }
+.metrics-panel { margin-top: 1rem; padding: 1rem; }
+.metrics-panel summary { cursor: pointer; font-weight: 700; }
+.metrics-panel dt { font-weight: 650; }
+.metrics-panel dd { margin: 0 0 .55rem; color: var(--muted); }
+.sla-warning { color: #8a431e; font-weight: 650; }
+#detail-sla { font-size: .82rem; margin-top: .6rem; }
+.comments { list-style: none; padding: 0; margin: .6rem 0; display: grid; gap: .5rem; }
+.comments li { border: 1px solid var(--line); border-radius: .55rem; padding: .6rem; }
+.comments .internal-note { background: #fff5e4; }
+.comments p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.comments time { font-size: .75rem; color: var(--muted); display: block; }
+.check { display: flex; gap: .5rem; align-items: center; }
+.check input { width: auto; }
+.admin-form { max-width: 32rem; margin: 1rem 0; }
+.account-list { list-style: none; padding: 0; }
+.account-list li { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; margin-top: .6rem; }
+#admin-message { overflow-wrap: anywhere; }
 .edit-form > .actions { grid-column: 1 / -1; }
 .activity { border-top: 1px solid var(--line); padding-top: .8rem; margin-top: 1rem; }
 .activity ol { margin: .55rem 0 0; padding-inline-start: 1.2rem; }

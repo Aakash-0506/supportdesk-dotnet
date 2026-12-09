@@ -1,0 +1,34 @@
+services:
+  database:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    environment:
+      ACCEPT_EULA: 'Y'
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in .env}
+    volumes:
+      - supportdesk-sql:/var/opt/mssql
+    healthcheck:
+      test: [CMD-SHELL, '/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$$MSSQL_SA_PASSWORD" -Q "SELECT 1" -b']
+      interval: 6s
+      timeout: 5s
+      retries: 20
+  app:
+    build: .
+    depends_on:
+      database:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:${SUPPORTDESK_PORT:-5129}:8080'
+    environment:
+      Demo__Enabled: 'true'
+      ConnectionStrings__SqlServer: 'Server=database;Database=SupportDesk;User ID=sa;Encrypt=True;TrustServerCertificate=True'
+      SqlServer__Password: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in .env}
+      Admin__Email: ${SUPPORTDESK_ADMIN_EMAIL:-}
+      Admin__Password: ${SUPPORTDESK_ADMIN_PASSWORD:-}
+    volumes:
+      - supportdesk-keys:/home/app/.aspnet/DataProtection-Keys
+
+volumes:
+  supportdesk-sql:
+  supportdesk-keys:

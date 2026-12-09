@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -18,15 +19,17 @@ public sealed record LoginRequest(
 [ApiController]
 [Route("api/session")]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-public sealed class SessionController(DeskDb db, IPasswordHasher<DeskUser> hasher, IOptions<TriageOptions> triage) : ControllerBase
+public sealed class SessionController(DeskDb db, IPasswordHasher<DeskUser> hasher, IOptions<TriageOptions> triage,
+    DeskSettings settings) : ControllerBase
 {
     [HttpPost]
     [Consumes("application/json")]
+    [EnableRateLimiting("AccountRequests")]
     public async Task<IActionResult> Login(LoginRequest input, CancellationToken cancellationToken)
     {
         var email = input.Email.Trim().ToLowerInvariant();
         var user = await db.Users.SingleOrDefaultAsync(item => item.Email == email, cancellationToken);
-        if (user is null || hasher.VerifyHashedPassword(user, user.PasswordHash, input.Password) ==
+        if (user is null || (user.IsDemo && !settings.DemoEnabled) || hasher.VerifyHashedPassword(user, user.PasswordHash, input.Password) ==
             PasswordVerificationResult.Failed)
         {
             return Problem(statusCode: 401, title: "The email or password is incorrect.");
@@ -35,7 +38,8 @@ public sealed class SessionController(DeskDb db, IPasswordHasher<DeskUser> hashe
         var identity = new ClaimsIdentity([
             new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim(ClaimTypes.Name, user.Name),
-            new Claim(ClaimTypes.Role, user.Role)
+            new Claim(ClaimTypes.Role, user.Role),
+            new Claim("session_version", user.SessionVersion.ToString())
         ], CookieAuthenticationDefaults.AuthenticationScheme);
         await HttpContext.SignInAsync(new ClaimsPrincipal(identity));
         return Ok(new SessionView(user.Id, user.Name, user.Role, triage.Value.Mode != "Manual"));
@@ -44,7 +48,10 @@ public sealed class SessionController(DeskDb db, IPasswordHasher<DeskUser> hashe
     [Authorize]
     [HttpGet]
     public SessionView Current() => new(User.UserId(), User.Identity!.Name!,
-        User.IsInRole(Roles.Agent) ? Roles.Agent : Roles.Employee, triage.Value.Mode != "Manual");
+        User.FindFirstValue(ClaimTypes.Role)!, triage.Value.Mode != "Manual");
+
+    [HttpGet("options")]
+    public DeskSettings Options() => settings;
 
     [Authorize]
     [HttpGet("antiforgery")]

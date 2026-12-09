@@ -21,7 +21,11 @@
         <button type="submit" class="primary">Sign in</button>
       </form>
       <p id="login-message" role="status"></p>
-      <div class="demo">
+      <div class="actions">
+        <button id="register-open" type="button" class="secondary" hidden>Create account</button>
+        <button id="reset-open" type="button" class="secondary">Use a reset code</button>
+      </div>
+      <div class="demo" id="demo-accounts" hidden>
         <p>Try a demo account</p>
         <div class="actions">
           <button type="button" data-demo="employee" class="secondary">Employee</button>
@@ -66,6 +70,12 @@
             <select id="status-filter"><option value="">All statuses</option><option>Open</option><option value="InProgress">In progress</option><option>Resolved</option></select>
             <label class="visually-hidden" for="priority-filter">Priority</label>
             <select id="priority-filter"><option value="">All priorities</option><option>Low</option><option>Normal</option><option>High</option><option>Urgent</option></select>
+            <div id="queue-filter-field" hidden>
+              <label class="visually-hidden" for="queue-filter">Agent queue</label>
+              <select id="queue-filter"><option value="">All assignments</option><option value="Mine">Assigned to me</option><option value="Unassigned">Unassigned</option><option value="ManualReview">Needs manual review</option></select>
+            </div>
+            <label class="visually-hidden" for="sort-filter">Sort tickets</label>
+            <select id="sort-filter"><option value="Updated">Last updated</option><option value="Priority">Highest priority</option></select>
             <button type="submit" class="secondary">Apply</button>
           </form>
         </div>
@@ -85,8 +95,37 @@
           </div>
         </div>
       </section>
+      <details id="queue-metrics" class="panel metrics-panel" hidden>
+        <summary>Queue metrics</summary>
+        <dl id="metrics-results" aria-live="polite"></dl>
+      </details>
+    </main>
+    <main id="admin-view" class="dashboard" hidden>
+      <h1>Account management</h1>
+      <form id="admin-form" class="stack admin-form">
+        <label>Name<input name="name" required maxlength="80"></label>
+        <label>Email<input name="email" type="email" required maxlength="200"></label>
+        <label>Initial password<input name="password" type="password" required minlength="12" maxlength="100" autocomplete="new-password"></label>
+        <div class="field"><label for="new-account-role">Role</label><select id="new-account-role" name="role"><option>Employee</option><option>Agent</option></select></div>
+        <button class="primary" type="submit">Create account</button>
+      </form>
+      <p id="admin-message" class="notice" role="status" hidden></p>
+      <h2>Accounts</h2>
+      <ul id="account-list" class="account-list"></ul>
     </main>
   </div>
+
+  <dialog id="account-dialog" aria-labelledby="account-dialog-title">
+    <div class="dialog-header"><h2 id="account-dialog-title">Create account</h2><button type="button" class="icon-button" data-close="account-dialog" aria-label="Close account form">×</button></div>
+    <form id="account-form" class="stack">
+      <label id="register-name">Name<input name="name" maxlength="80" autocomplete="name"></label>
+      <label>Email<input name="email" type="email" required maxlength="200" autocomplete="username"></label>
+      <label id="reset-code" hidden>Reset code<input name="token" minlength="64" maxlength="64" autocomplete="off"></label>
+      <label>New password<input name="password" type="password" required minlength="12" maxlength="100" autocomplete="new-password"></label>
+      <p id="account-message" class="notice" role="status" hidden></p>
+      <button id="account-submit" class="primary" type="submit">Create account</button>
+    </form>
+  </dialog>
 
   <dialog id="create-dialog" aria-labelledby="create-heading">
     <div class="dialog-header"><h2 id="create-heading">New ticket</h2><button type="button" class="icon-button" data-close="create-dialog" aria-label="Close new ticket">×</button></div>
@@ -94,11 +133,11 @@
       <label>Title<input name="title" required minlength="5" maxlength="120" placeholder="Example: VPN disconnects during calls"></label>
       <label>Description<textarea name="description" required minlength="12" maxlength="4000" rows="5" placeholder="What happened, and when did it start?"></textarea></label>
       <div class="field">
-        <label for="ticket-evidence">Screenshots (optional)</label>
-        <input id="ticket-evidence" type="file" name="evidence" accept="image/png,image/jpeg,.png,.jpg,.jpeg" multiple aria-describedby="evidence-help">
-        <p class="muted field-help" id="evidence-help">Up to 3 PNG or JPEG files, 2 MB each. The support team can view them with your ticket.</p>
+        <label for="ticket-evidence">Screenshots and logs (optional)</label>
+        <input id="ticket-evidence" type="file" name="evidence" accept="image/png,image/jpeg,.png,.jpg,.jpeg,.log,.txt" multiple aria-describedby="evidence-help">
+        <p class="muted field-help" id="evidence-help">Up to 3 files. PNG or JPEG screenshots can be up to 2 MB. UTF-8 text logs can be up to 256 KB.</p>
         <ul id="selected-evidence" class="selected-evidence" hidden></ul>
-        <button type="button" id="clear-evidence" class="secondary clear-evidence" hidden>Clear screenshots</button>
+        <button type="button" id="clear-evidence" class="secondary clear-evidence" hidden>Clear attachments</button>
       </div>
       <p id="create-message" class="notice" role="status" hidden></p>
       <div class="actions"><button type="submit" class="primary">Submit ticket</button><button type="button" class="secondary" data-close="create-dialog">Cancel</button></div>
@@ -109,9 +148,10 @@
     <div class="dialog-header"><div><p class="eyebrow" id="ticket-label"></p><h2 id="detail-title">Ticket details</h2></div><button type="button" data-close="detail-dialog" class="icon-button" aria-label="Close ticket">×</button></div>
     <p id="detail-meta" class="muted"></p>
     <div id="detail-badges" class="actions"></div>
+    <p id="detail-sla" class="muted"></p>
     <p id="detail-description" class="description"></p>
     <section id="ticket-evidence-section" class="evidence-section" aria-labelledby="evidence-heading" hidden>
-      <h3 id="evidence-heading">Screenshots</h3>
+      <h3 id="evidence-heading">Attachments</h3>
       <ul id="ticket-evidence-list" class="evidence-list"></ul>
     </section>
     <p id="detail-message" class="notice" role="status" hidden></p>
@@ -129,6 +169,15 @@
       <div class="field"><label for="assignee">Assignee</label><select name="assigneeId" id="assignee"></select></div>
       <div class="actions"><button type="submit" class="primary">Save changes</button></div>
     </form>
+    <section class="activity" aria-labelledby="conversation-heading">
+      <h3 id="conversation-heading">Conversation</h3>
+      <ol id="comment-list" class="comments"></ol>
+      <form id="comment-form" class="stack">
+        <label>Reply<textarea name="body" rows="3" maxlength="2000" required></textarea></label>
+        <label id="internal-note-field" class="check" hidden><input type="checkbox" name="isInternalNote">Agent-only note</label>
+        <div class="actions"><button type="submit" class="primary">Post message</button></div>
+      </form>
+    </section>
     <section class="activity"><h3>Activity</h3><ol id="activity-list"></ol></section>
   </dialog>
 </body>

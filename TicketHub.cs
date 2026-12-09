@@ -12,6 +12,7 @@ public interface ITicketClient
 public sealed class TicketHub : Hub<ITicketClient>
 {
     public const string AgentGroup = "support-agents";
+    public static string OwnerGroup(int id) => $"ticket-owner:{id}";
 
     public override async Task OnConnectedAsync()
     {
@@ -19,18 +20,23 @@ public sealed class TicketHub : Hub<ITicketClient>
         {
             await Groups.AddToGroupAsync(Context.ConnectionId, AgentGroup);
         }
+        else if (Context.User.IsInRole(Roles.Employee))
+        {
+            await Groups.AddToGroupAsync(Context.ConnectionId, OwnerGroup(Context.User.UserId()));
+        }
         await base.OnConnectedAsync();
     }
 }
 
 public sealed class TicketEvents(IHubContext<TicketHub, ITicketClient> hub, ILogger<TicketEvents> logger)
 {
-    public async Task ChangedAsync(Ticket ticket)
+    public async Task ChangedAsync(Ticket ticket, bool agentsOnly = false)
     {
         try
         {
-            await Task.WhenAll(hub.Clients.Group(TicketHub.AgentGroup).TicketChanged(ticket.Id),
-                hub.Clients.User(ticket.EmployeeId.ToString()).TicketChanged(ticket.Id));
+            var audience = agentsOnly ? hub.Clients.Group(TicketHub.AgentGroup) :
+                hub.Clients.Groups([TicketHub.AgentGroup, TicketHub.OwnerGroup(ticket.EmployeeId)]);
+            await audience.TicketChanged(ticket.Id);
         }
         catch (Exception exception)
         {
