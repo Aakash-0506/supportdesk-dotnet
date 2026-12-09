@@ -1,0 +1,18 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Run SupportDesk",
+      "type": "process",
+      "command": "dotnet",
+      "args": [
+        "run", "--project", "${workspaceFolder}/SupportDesk.csproj",
+        "--artifacts-path", "${env:TEMP}/SupportDeskPortfolio-artifacts"
+      ],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": "$msCompile",
+      "presentation": { "reveal": "always", "panel": "dedicated" },
+      "group": { "kind": "build", "isDefault": true }
+    }
+  ]
+}

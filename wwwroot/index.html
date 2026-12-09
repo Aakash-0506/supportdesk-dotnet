@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#172821">
+  <title>SupportDesk · IT Helpdesk</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/lib/signalr.min.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main id="login" class="login-shell">
+    <div class="login-card">
+      <div class="brand dark"><span class="brand-mark" aria-hidden="true">S</span>SupportDesk</div>
+      <h1>Sign in to SupportDesk</h1>
+      <p class="muted">Submit an IT request or manage the support queue.</p>
+      <form id="login-form" class="stack">
+        <label>Email<input name="email" type="email" autocomplete="username" maxlength="200" required></label>
+        <label>Password<input name="password" type="password" autocomplete="current-password" maxlength="100" required></label>
+        <button type="submit" class="primary">Sign in</button>
+      </form>
+      <p id="login-message" role="status"></p>
+      <div class="demo">
+        <p>Try a demo account</p>
+        <div class="actions">
+          <button type="button" data-demo="employee" class="secondary">Employee</button>
+          <button type="button" data-demo="agent" class="secondary">Support agent</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div id="workspace" class="workspace" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">S</span>SupportDesk</a>
+      <div class="account">
+        <span class="avatar" id="avatar" aria-hidden="true"></span>
+        <div><strong id="account-name"></strong><span id="account-role"></span></div>
+      </div>
+      <button id="sign-out" type="button" class="sign-out">Sign out</button>
+    </aside>
+    <main id="dashboard" class="dashboard">
+      <header class="page-header">
+        <div><h1 id="page-heading">Support tickets</h1><p class="muted" id="page-subtitle"></p></div>
+        <div class="actions">
+          <span id="live-status" class="connection" role="status">Connecting</span>
+          <button id="create-open" type="button" class="primary">+ New ticket</button>
+        </div>
+      </header>
+
+      <div class="stats" aria-label="Ticket counts">
+        <button type="button" class="stat" data-status="" aria-pressed="true"><span>All tickets</span><strong id="count-total">–</strong></button>
+        <button type="button" class="stat" data-status="Open" aria-pressed="false"><span>Open</span><strong id="count-open">–</strong></button>
+        <button type="button" class="stat" data-status="InProgress" aria-pressed="false"><span>In progress</span><strong id="count-inProgress">–</strong></button>
+        <button type="button" class="stat" data-status="Resolved" aria-pressed="false"><span>Resolved</span><strong id="count-resolved">–</strong></button>
+      </div>
+
+      <section class="panel" aria-labelledby="ticket-list-heading">
+        <div class="table-heading">
+          <div><h2 id="ticket-list-heading">Ticket queue</h2><p class="muted" id="result-count" role="status"></p></div>
+          <form id="filters" class="filters">
+            <label class="visually-hidden" for="search">Search tickets</label>
+            <input id="search" type="search" placeholder="Search tickets" maxlength="120">
+            <label class="visually-hidden" for="status-filter">Status</label>
+            <select id="status-filter"><option value="">All statuses</option><option>Open</option><option value="InProgress">In progress</option><option>Resolved</option></select>
+            <label class="visually-hidden" for="priority-filter">Priority</label>
+            <select id="priority-filter"><option value="">All priorities</option><option>Low</option><option>Normal</option><option>High</option><option>Urgent</option></select>
+            <button type="submit" class="secondary">Apply</button>
+          </form>
+        </div>
+        <p id="page-message" class="notice" role="status" hidden></p>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Ticket</th><th scope="col">Status</th><th scope="col">Priority</th><th scope="col">Assignee</th><th scope="col">Updated</th></tr></thead>
+            <tbody id="ticket-rows"></tbody>
+          </table>
+        </div>
+        <div id="empty-state" class="empty" hidden>No tickets match these filters.</div>
+        <div class="pagination">
+          <span class="muted" id="page-number"></span>
+          <div class="actions">
+            <button type="button" id="prev-page" class="secondary">Previous</button>
+            <button type="button" id="next-page" class="secondary">Next</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="create-dialog" aria-labelledby="create-heading">
+    <div class="dialog-header"><h2 id="create-heading">New ticket</h2><button type="button" class="icon-button" data-close="create-dialog" aria-label="Close new ticket">×</button></div>
+    <form id="create-form" class="stack">
+      <label>Title<input name="title" required minlength="5" maxlength="120" placeholder="Example: VPN disconnects during calls"></label>
+      <label>Description<textarea name="description" required minlength="12" maxlength="4000" rows="5" placeholder="What happened, and when did it start?"></textarea></label>
+      <p id="create-message" class="notice" role="status" hidden></p>
+      <div class="actions"><button type="submit" class="primary">Submit ticket</button><button type="button" class="secondary" data-close="create-dialog">Cancel</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="detail-dialog" class="detail-dialog" aria-labelledby="detail-title">
+    <div class="dialog-header"><div><p class="eyebrow" id="ticket-label"></p><h2 id="detail-title">Ticket details</h2></div><button type="button" data-close="detail-dialog" class="icon-button" aria-label="Close ticket">×</button></div>
+    <p id="detail-meta" class="muted"></p>
+    <div id="detail-badges" class="actions"></div>
+    <p id="detail-description" class="description"></p>
+    <p id="detail-message" class="notice" role="status" hidden></p>
+    <button type="button" id="reload-detail" class="secondary" hidden>Reload ticket</button>
+    <section id="triage-panel" class="triage-panel" hidden>
+      <h3 id="triage-title">Triage suggestion</h3><p id="triage-description"></p>
+      <div id="triage-badges" class="actions"></div>
+      <button type="button" id="use-suggestion" class="secondary" hidden>Use suggestion</button>
+      <button type="button" id="retry-triage" class="secondary" hidden>Retry triage</button>
+    </section>
+    <form id="edit-form" class="edit-form" hidden>
+      <div class="field"><label for="edit-status">Status</label><select id="edit-status" name="status"><option>Open</option><option value="InProgress">In progress</option><option>Resolved</option></select></div>
+      <div class="field"><label for="edit-priority">Priority</label><select id="edit-priority" name="priority"><option>Low</option><option>Normal</option><option>High</option><option>Urgent</option></select></div>
+      <div class="field"><label for="edit-category">Category</label><select id="edit-category" name="category"><option>Access</option><option>Hardware</option><option>Network</option><option>Software</option><option>Other</option></select></div>
+      <div class="field"><label for="assignee">Assignee</label><select name="assigneeId" id="assignee"></select></div>
+      <div class="actions"><button type="submit" class="primary">Save changes</button></div>
+    </form>
+    <section class="activity"><h3>Activity</h3><ol id="activity-list"></ol></section>
+  </dialog>
+</body>
+</html>
