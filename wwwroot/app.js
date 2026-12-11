@@ -282,11 +282,11 @@ function setLive(value, connected = false) {
     el('live-status').classList.toggle('is-live', connected);
 }
 
-function endSession() {
+async function endSession() {
     if (sessionEnding) return;
     sessionEnding = true;
     state.user = null;
-    stopLiveUpdates();
+    await Promise.race([stopLiveUpdates(), new Promise(resolve => setTimeout(resolve, 350))]);
     location.replace('/?session=expired');
 }
 
