@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -55,6 +56,39 @@ public sealed class TriageTests
             return Response(null);
         })) { Timeout = TimeSpan.FromMilliseconds(30) };
         Assert.Null(await Engine(client).SuggestAsync("VPN issue", "Network disconnects during calls.", default));
+    }
+
+    [Fact]
+    public async Task ReasoningBudgetIsConfigurableAndTruncationFallsBackToManualReview()
+    {
+        using var client = new HttpClient(new TestHandler(async (request, ct) =>
+        {
+            using var body = await request.Content!.ReadFromJsonAsync<JsonDocument>(ct);
+            Assert.Equal(4096, body!.RootElement.GetProperty("max_completion_tokens").GetInt32());
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new
+            {
+                choices = new[] { new { finish_reason = "length", message = new { content = "partial JSON" } } }
+            }) };
+        }));
+        var engine = new TriageEngine(client, Options.Create(new TriageOptions
+        {
+            Mode = "OpenAI", ApiKey = "fixture", Model = "fixture", Endpoint = "http://localhost/fixture", MaxCompletionTokens = 4096
+        }), NullLogger<TriageEngine>.Instance);
+        Assert.Null(await engine.SuggestAsync("VPN issue", "Network disconnects during calls.", default));
+    }
+
+    [Fact]
+    public async Task ManualModeDoesNotOpenADatabaseScope()
+    {
+        using var worker = new TriageWorker(new NoDbScope(), Options.Create(new TriageOptions { Mode = "Manual" }),
+            NullLogger<TriageWorker>.Instance);
+        await worker.StartAsync(default);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    private sealed class NoDbScope : IServiceScopeFactory
+    {
+        public IServiceScope CreateScope() => throw new InvalidOperationException("Manual mode never polls the database.");
     }
 
     private static TriageEngine Engine(HttpClient client, string mode = "OpenAI") => new(client,

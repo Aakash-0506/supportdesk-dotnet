@@ -29,21 +29,27 @@ public sealed class SessionController(DeskDb db, IPasswordHasher<DeskUser> hashe
     {
         var email = input.Email.Trim().ToLowerInvariant();
         var user = await db.Users.SingleOrDefaultAsync(item => item.Email == email, cancellationToken);
-        if (user is null || (user.IsDemo && !settings.DemoEnabled) || hasher.VerifyHashedPassword(user, user.PasswordHash, input.Password) ==
-            PasswordVerificationResult.Failed)
+        if (user is null || !user.IsActive || (user.IsDemo && !settings.DemoEnabled)) return InvalidCredentials();
+        var verification = hasher.VerifyHashedPassword(user, user.PasswordHash, input.Password);
+        if (verification == PasswordVerificationResult.Failed) return InvalidCredentials();
+        if (verification == PasswordVerificationResult.SuccessRehashNeeded)
         {
-            return Problem(statusCode: 401, title: "The email or password is incorrect.");
+            user.PasswordHash = hasher.HashPassword(user, input.Password);
+            try { await db.SaveChangesAsync(cancellationToken); }
+            catch (DbUpdateConcurrencyException) { return InvalidCredentials(); }
         }
 
         var identity = new ClaimsIdentity([
             new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim(ClaimTypes.Name, user.Name),
             new Claim(ClaimTypes.Role, user.Role),
-            new Claim("session_version", user.SessionVersion.ToString())
+            new Claim(DeskClaims.SessionVersionClaim, user.SessionVersion.ToString())
         ], CookieAuthenticationDefaults.AuthenticationScheme);
         await HttpContext.SignInAsync(new ClaimsPrincipal(identity));
         return Ok(new SessionView(user.Id, user.Name, user.Role, triage.Value.Mode != "Manual"));
     }
+
+    private IActionResult InvalidCredentials() => Problem(statusCode: 401, title: "The email or password is incorrect.");
 
     [Authorize]
     [HttpGet]
@@ -71,5 +77,8 @@ public sealed record SessionView(int Id, string Name, string Role, bool TriageEn
 
 public static class DeskClaims
 {
+    public const string SessionVersionClaim = "session_version";
     public static int UserId(this ClaimsPrincipal user) => int.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier)!);
+    public static Guid? SessionVersion(this ClaimsPrincipal user) =>
+        Guid.TryParse(user.FindFirstValue(SessionVersionClaim), out var version) ? version : null;
 }

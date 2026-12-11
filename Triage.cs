@@ -11,6 +11,7 @@ public sealed class TriageOptions
     public string Endpoint { get; init; } = "";
     public string Model { get; init; } = "";
     public string ApiKey { get; init; } = "";
+    public int MaxCompletionTokens { get; init; } = 1200;
 }
 
 public sealed class TriageEngine(HttpClient client, IOptions<TriageOptions> settings, ILogger<TriageEngine> logger)
@@ -38,7 +39,7 @@ public sealed class TriageEngine(HttpClient client, IOptions<TriageOptions> sett
         request.Content = JsonContent.Create(new
         {
             model = options.Model,
-            max_completion_tokens = 240,
+            max_completion_tokens = options.MaxCompletionTokens,
             messages = new[]
             {
                 new
@@ -77,7 +78,13 @@ public sealed class TriageEngine(HttpClient client, IOptions<TriageOptions> sett
         response.EnsureSuccessStatusCode();
         using var envelope = await response.Content.ReadFromJsonAsync<JsonDocument>(ct);
         if (envelope is null) return null;
-        var content = envelope.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString();
+        var choice = envelope.RootElement.GetProperty("choices")[0];
+        if (choice.TryGetProperty("finish_reason", out var finish) && finish.GetString() == "length")
+        {
+            logger.LogWarning("Triage reached its completion limit of {MaxCompletionTokens} tokens", options.MaxCompletionTokens);
+            return null;
+        }
+        var content = choice.GetProperty("message").GetProperty("content").GetString();
         if (string.IsNullOrWhiteSpace(content))
         {
             logger.LogWarning("The triage provider returned no suggestion text or refused the request");
@@ -129,10 +136,11 @@ public sealed class TriageEngine(HttpClient client, IOptions<TriageOptions> sett
     }
 }
 
-public sealed class TriageWorker(IServiceScopeFactory scopes, ILogger<TriageWorker> logger) : BackgroundService
+public sealed class TriageWorker(IServiceScopeFactory scopes, IOptions<TriageOptions> settings, ILogger<TriageWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (settings.Value.Mode == "Manual") return;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {

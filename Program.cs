@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -75,9 +76,12 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
             var db = context.HttpContext.RequestServices.GetRequiredService<DeskDb>();
             var id = user.UserId();
             var account = await db.Users.AsNoTracking().Where(item => item.Id == id)
-                .Select(item => new { item.SessionVersion, item.IsDemo }).SingleOrDefaultAsync(context.HttpContext.RequestAborted);
-            if (account is null || (!demoEnabled && account.IsDemo) || user.FindFirst("session_version")?.Value != account.SessionVersion.ToString())
+                .Select(item => new { item.SessionVersion, item.IsDemo, item.IsActive }).SingleOrDefaultAsync(context.HttpContext.RequestAborted);
+            if (account is null || !account.IsActive || (!demoEnabled && account.IsDemo) || user.SessionVersion() != account.SessionVersion)
+            {
                 context.RejectPrincipal();
+                await context.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+            }
         };
         options.Events.OnRedirectToLogin = context =>
         {
@@ -95,6 +99,8 @@ builder.Services.AddSingleton<IPasswordHasher<DeskUser>, PasswordHasher<DeskUser
 builder.Services.AddDbContext<DeskDb>(options =>
     options.UseSqlServer(DeskSchema.ConnectionString(builder.Configuration)));
 builder.Services.AddOptions<TriageOptions>().BindConfiguration("Triage")
+    .Validate(options => options.MaxCompletionTokens is >= 240 and <= 32768,
+        "Triage:MaxCompletionTokens must be between 240 and 32768.")
     .Validate(options => options.Mode is "Demo" or "OpenAI" or "Manual",
         "Triage:Mode must be Demo, OpenAI or Manual.")
     .Validate(options => options.Mode != "OpenAI" ||

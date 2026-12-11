@@ -11,7 +11,8 @@ using Microsoft.EntityFrameworkCore;
 namespace SupportDesk;
 
 public sealed record DeskSettings(bool DemoEnabled, bool RegistrationEnabled);
-public sealed record AccountView(int Id, string Name, string Email, string Role);
+public sealed record AccountView(int Id, string Name, string Email, string Role, bool IsActive);
+public sealed record ChangeAccount(string? Role, bool? IsActive, bool RevokeSessions = false);
 public sealed record AccountInput(
     [Required, StringLength(80)] string Name,
     [Required, StringLength(200), EmailAddress] string Email,
@@ -25,12 +26,13 @@ public sealed record ResetPasswordInput(
 [ApiController]
 [Route("api/accounts")]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-public sealed class AccountsController(DeskDb db, IPasswordHasher<DeskUser> hasher, DeskSettings settings) : ControllerBase
+public sealed class AccountsController(DeskDb db, IPasswordHasher<DeskUser> hasher, DeskSettings settings,
+    TicketEvents events) : ControllerBase
 {
     [HttpGet]
     [Authorize(Roles = Roles.Admin)]
     public Task<List<AccountView>> List(CancellationToken ct) => db.Users.AsNoTracking().Where(user => !user.IsDemo)
-        .OrderBy(user => user.Name).Select(user => new AccountView(user.Id, user.Name, user.Email, user.Role)).ToListAsync(ct);
+        .OrderBy(user => user.Name).Select(user => new AccountView(user.Id, user.Name, user.Email, user.Role, user.IsActive)).ToListAsync(ct);
 
     [HttpPost]
     [Authorize(Roles = Roles.Admin)]
@@ -50,15 +52,59 @@ public sealed class AccountsController(DeskDb db, IPasswordHasher<DeskUser> hash
 
     [HttpPost("{id:int}/reset-token")]
     [Authorize(Roles = Roles.Admin)]
+    [ValidateAntiForgeryToken]
     public async Task<IActionResult> IssueResetToken(int id, CancellationToken ct)
     {
-        var user = await db.Users.SingleOrDefaultAsync(item => item.Id == id && !item.IsDemo, ct);
+        var user = await db.Users.SingleOrDefaultAsync(item => item.Id == id && item.IsActive && !item.IsDemo, ct);
         if (user is null) return NotFound();
         var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         user.ResetTokenHash = Hash(token);
         user.ResetExpiresAt = DateTime.UtcNow.AddMinutes(30);
-        await db.SaveChangesAsync(ct);
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException) { return ConcurrentChange(); }
         return Ok(new { token, expiresAt = user.ResetExpiresAt });
+    }
+
+    [HttpPatch("{id:int}")]
+    [Authorize(Roles = Roles.Admin)]
+    [ValidateAntiForgeryToken]
+    [Consumes("application/json")]
+    public async Task<ActionResult<AccountView>> Change(int id, ChangeAccount input, CancellationToken ct)
+    {
+        if (input.Role is not (null or Roles.Agent or Roles.Employee))
+            return Problem(statusCode: 400, title: "Select Employee or Agent.");
+        var user = await db.Users.SingleOrDefaultAsync(item => item.Id == id && !item.IsDemo && item.Role != Roles.Admin, ct);
+        if (user is null) return NotFound();
+
+        var role = input.Role ?? user.Role;
+        var active = input.IsActive ?? user.IsActive;
+        if (user.Role == role && user.IsActive == active && !input.RevokeSessions) return ViewOf(user);
+
+        var removedAssignments = user.Role == Roles.Agent && (!active || role != Roles.Agent)
+            ? await db.Tickets.Where(item => item.AssigneeId == id && item.Status != TicketStatus.Resolved).ToListAsync(ct)
+            : [];
+        foreach (var ticket in removedAssignments)
+        {
+            ticket.AssigneeId = null;
+            ticket.UpdatedAt = DateTime.UtcNow;
+            ticket.Revision = Guid.NewGuid();
+            ticket.Activity.Add(new TicketActivity { Actor = User.Identity!.Name!, Message = "Unassigned after an account change." });
+        }
+
+        var priorVersion = user.SessionVersion;
+        user.Role = role;
+        user.IsActive = active;
+        user.SessionVersion = Guid.NewGuid();
+        if (!active)
+        {
+            user.ResetTokenHash = null;
+            user.ResetExpiresAt = null;
+        }
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException) { return ConcurrentChange(); }
+        await events.SessionEndedAsync(user.Id, priorVersion);
+        foreach (var ticket in removedAssignments) await events.ChangedAsync(ticket);
+        return ViewOf(user);
     }
 
     [HttpPost("reset-password")]
@@ -67,18 +113,20 @@ public sealed class AccountsController(DeskDb db, IPasswordHasher<DeskUser> hash
     public async Task<IActionResult> Reset(ResetPasswordInput input, CancellationToken ct)
     {
         var email = NormalizeEmail(input.Email);
-        var user = await db.Users.SingleOrDefaultAsync(item => item.Email == email && !item.IsDemo, ct);
+        var user = await db.Users.SingleOrDefaultAsync(item => item.Email == email && item.IsActive && !item.IsDemo, ct);
         if (user?.ResetTokenHash is not { } hash || user.ResetExpiresAt is not { } expires ||
             expires <= DateTime.UtcNow || !CryptographicOperations.FixedTimeEquals(
                 Encoding.ASCII.GetBytes(hash), Encoding.ASCII.GetBytes(Hash(input.Token.Trim().ToUpperInvariant()))))
             return Problem(statusCode: 400, title: "The reset code is invalid or expired.");
 
+        var priorVersion = user.SessionVersion;
         user.PasswordHash = hasher.HashPassword(user, input.NewPassword);
         user.SessionVersion = Guid.NewGuid();
         user.ResetTokenHash = null;
         user.ResetExpiresAt = null;
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException) { return Problem(statusCode: 400, title: "The reset code has already been used."); }
+        await events.SessionEndedAsync(user.Id, priorVersion);
         return NoContent();
     }
 
@@ -97,10 +145,12 @@ public sealed class AccountsController(DeskDb db, IPasswordHasher<DeskUser> hash
         {
             return EmailInUse();
         }
-        return StatusCode(201, new AccountView(user.Id, user.Name, user.Email, user.Role));
+        return StatusCode(201, ViewOf(user));
     }
 
     private IActionResult EmailInUse() => Problem(statusCode: 409, title: "An account already uses that email address.");
+    private ObjectResult ConcurrentChange() => Problem(statusCode: 409, title: "The account changed. Reload it and retry.");
+    private static AccountView ViewOf(DeskUser user) => new(user.Id, user.Name, user.Email, user.Role, user.IsActive);
     private static string NormalizeEmail(string email) => email.Trim().ToLowerInvariant();
     private static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(token)));
 }

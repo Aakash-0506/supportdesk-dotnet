@@ -43,7 +43,7 @@ From this directory, set an `MSSQL_SA_PASSWORD` environment variable with a SQL 
 | `Accounts__AllowRegistration` | Allow self-service employee registration. Defaults to on in demo mode. |
 | `Admin__Email`, `Admin__Password` | Bootstrap the first administrator, with a password of at least 12 characters. |
 
-In Compose, set `SUPPORTDESK_ADMIN_EMAIL` and `SUPPORTDESK_ADMIN_PASSWORD` to initialize the administrator. Admins can provision employees and agents and issue a single-use reset code valid for 30 minutes. Share the code through a secure channel. The user enters it through **Use a reset code** on the sign-in screen. A successful reset invalidates earlier API sessions. Leave demo disabled in a shared deployment and supply HTTPS through Kestrel or a trusted proxy.
+In Compose, set `SUPPORTDESK_ADMIN_EMAIL` and `SUPPORTDESK_ADMIN_PASSWORD` to initialize the administrator. In **Account management**, admins can provision employees and agents, change their roles, deactivate or reactivate accounts, revoke sessions, and issue single-use reset codes valid for 30 minutes. Changing an account's role or status revokes its existing sessions. Deactivation or demotion also releases the agent's unresolved assignments. Users enter their reset code through **Use a reset code** on the sign-in screen. Leave demo disabled in a shared deployment and supply HTTPS through Kestrel or a trusted proxy.
 
 ### Database migrations
 
@@ -66,7 +66,7 @@ $env:Triage__Mode='OpenAI'
 dotnet run --artifacts-path "$env:TEMP/SupportDeskPortfolio-artifacts"
 ```
 
-`Triage:Model` and `Triage:Endpoint` can be overridden through user secrets or environment variables. Set `Triage__Mode` to `Manual` to skip suggestions entirely. The provider call has a 12-second timeout. A timeout, refused request, or invalid response moves the ticket to **Manual review**. Agents can continue working and retry triage when a provider is enabled. [OpenAI Chat Completions reference](https://developers.openai.com/api/reference/resources/chat)
+`Triage:Model` and `Triage:Endpoint` can be overridden through user secrets or environment variables. `Triage:MaxCompletionTokens` defaults to 1200 and can be raised for a reasoning model. Set `Triage__Mode` to `Manual` to stop the triage worker from polling. The provider call has a 12-second timeout. A timeout, refusal, truncated response, or invalid response moves the ticket to **Manual review**. Agents can continue working and retry triage when a provider is enabled. [OpenAI Chat Completions reference](https://developers.openai.com/api/reference/resources/chat)
 
 ## Interview demonstration
 
@@ -90,7 +90,7 @@ Post a public reply and an agent-only note while both sessions are open. The fir
 | --- | --- | --- |
 | `POST /api/session` | Sign in with email and password | Demo accounts |
 | `GET`, `DELETE /api/session` | Read or end the current session | Signed in |
-| `GET /api/tickets` | List and filter by `q`, `status`, `priority`, `queue`, `sort`, `page`, and `pageSize`. Search supports ticket IDs and requester names. | Employees see their own, agents see all |
+| `GET /api/tickets` | List and filter by `q`, `status`, `priority`, `queue`, `sort`, `page`, and `pageSize`. Search `#12` for an exact ID or `500` for a matching ID or error text. | Employees see their own, agents see all |
 | `GET /api/tickets/counts` | Count visible tickets by status | Signed in |
 | `GET /api/session/antiforgery` | Get a form token for multipart uploads | Signed in |
 | `POST /api/tickets` | Create a JSON ticket or upload multipart `title`, `description`, and optional `evidence` files with `X-CSRF-Token` | Signed in |
@@ -107,7 +107,7 @@ The `Tickets` table stores the agent’s decisions separately from proposed cate
 
 ## Run the verification suite
 
-Run the xUnit suite with `dotnet test SupportDesk.Tests/SupportDesk.Tests.csproj`. It uses an isolated test database provider and local HTTP fixtures for AI responses. GitHub Actions runs the .NET build, xUnit tests, and a Docker Compose startup check on pushes and pull requests. The separate Node suite below tests against SQL Server and performs bounded local load checks.
+Run the xUnit suite with `dotnet test SupportDesk.Tests/SupportDesk.Tests.csproj`. It uses a real SQLite database in memory and local HTTP fixtures for AI responses. To use SQL Server instead, set `SUPPORTDESK_TEST_SQLSERVER` to a test server connection string before running the same command. The suite creates and removes its own isolated databases. GitHub Actions runs both database variants and checks the Docker Compose app's health. The Node suite below runs further SQL Server and bounded local load checks.
 
 Use Node.js 22.2 or newer. Start a second instance that uses a separate SQL Server database because the tests write synthetic tickets. In one PowerShell terminal:
 

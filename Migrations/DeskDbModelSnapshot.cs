@@ -35,6 +35,11 @@ namespace SupportDesk.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
 
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(true);
+
                     b.Property<bool>("IsDemo")
                         .HasColumnType("bit");
 
@@ -105,6 +110,9 @@ namespace SupportDesk.Migrations
 
                     b.Property<DateTime?>("ResolvedAt")
                         .HasColumnType("datetime2");
+
+                    b.Property<double?>("ResolvedDurationSeconds")
+                        .HasColumnType("float");
 
                     b.Property<Guid>("Revision")
                         .IsConcurrencyToken()

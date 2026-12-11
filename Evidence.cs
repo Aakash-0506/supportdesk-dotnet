@@ -57,7 +57,7 @@ public static class EvidenceLimits
             throw new EvidenceException("Upload a still screenshot.");
         }
 
-        // Encode fresh pixels to discard payload metadata such as JPEG EXIF and PNG text chunks.
+        // Bake orientation into fresh pixels before discarding EXIF and PNG text metadata.
         var info = new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
         using var bitmap = new SKBitmap(info);
         if (codec.GetPixels(info, bitmap.GetPixels()) != SKCodecResult.Success)
@@ -65,7 +65,8 @@ public static class EvidenceLimits
             throw new EvidenceException("The screenshot could not be decoded. Try exporting it again.");
         }
 
-        using var image = SKImage.FromBitmap(bitmap);
+        using var oriented = Orient(bitmap, codec.EncodedOrigin);
+        using var image = SKImage.FromBitmap(oriented ?? bitmap);
         using var cleaned = image?.Encode(format.Value, quality: 88);
         if (cleaned is null || cleaned.Size is <= 0 or > MaxFileBytes)
         {
@@ -80,6 +81,30 @@ public static class EvidenceLimits
             SizeBytes = (int)cleaned.Size,
             Content = cleaned.ToArray()
         };
+    }
+
+    private static SKBitmap? Orient(SKBitmap source, SKEncodedOrigin origin)
+    {
+        var w = source.Width;
+        var h = source.Height;
+        var matrix = origin switch
+        {
+            SKEncodedOrigin.TopRight => new SKMatrix(-1, 0, w, 0, 1, 0, 0, 0, 1),
+            SKEncodedOrigin.BottomRight => new SKMatrix(-1, 0, w, 0, -1, h, 0, 0, 1),
+            SKEncodedOrigin.BottomLeft => new SKMatrix(1, 0, 0, 0, -1, h, 0, 0, 1),
+            SKEncodedOrigin.LeftTop => new SKMatrix(0, 1, 0, 1, 0, 0, 0, 0, 1),
+            SKEncodedOrigin.RightTop => new SKMatrix(0, -1, h, 1, 0, 0, 0, 0, 1),
+            SKEncodedOrigin.RightBottom => new SKMatrix(0, -1, h, -1, 0, w, 0, 0, 1),
+            SKEncodedOrigin.LeftBottom => new SKMatrix(0, 1, 0, -1, 0, w, 0, 0, 1),
+            _ => SKMatrix.Identity
+        };
+        if (origin == SKEncodedOrigin.TopLeft || matrix == SKMatrix.Identity) return null;
+        var swapped = matrix.ScaleX == 0;
+        var output = new SKBitmap(new SKImageInfo(swapped ? h : w, swapped ? w : h, source.ColorType, source.AlphaType));
+        using var canvas = new SKCanvas(output);
+        canvas.SetMatrix(matrix);
+        canvas.DrawBitmap(source, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+        return output;
     }
 
     private static TicketEvidence ReadLog(string name, string extension, ReadOnlySpan<byte> bytes)

@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 
 namespace SupportDesk;
 
@@ -52,7 +53,7 @@ public sealed record TicketDetail(int Id, string Title, string Description, Tick
     Guid Revision, IReadOnlyList<ActivityView> Activity, IReadOnlyList<EvidenceView> Evidence,
     IReadOnlyList<CommentView> Comments, SlaView Sla, SuggestionDecision? SuggestionDecision);
 
-[Authorize]
+[Authorize(Roles = Roles.TicketParticipants)]
 [ApiController]
 [Route("api/tickets")]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
@@ -91,10 +92,14 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
         if (!string.IsNullOrWhiteSpace(q))
         {
             var term = q.Trim();
-            if (int.TryParse(term.TrimStart('#'), out var id) && id > 0)
+            if (term.StartsWith('#') && int.TryParse(term.AsSpan(1), out var id) && id > 0)
                 query = query.Where(ticket => ticket.Id == id);
             else
-                query = query.Where(ticket => ticket.Title.Contains(term) || ticket.Description.Contains(term) || ticket.Employee.Name.Contains(term));
+            {
+                var numericMatch = int.TryParse(term, out var number) && number > 0;
+                query = query.Where(ticket => (numericMatch && ticket.Id == number) || ticket.Title.Contains(term) ||
+                    ticket.Description.Contains(term) || ticket.Employee.Name.Contains(term));
+            }
         }
 
         var total = await query.CountAsync(ct);
@@ -122,7 +127,7 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
     [HttpGet("agents")]
     [Authorize(Roles = Roles.Agent)]
     public async Task<List<AgentView>> Agents(CancellationToken ct) => await db.Users.AsNoTracking()
-        .Where(user => user.Role == Roles.Agent && (settings.DemoEnabled || !user.IsDemo)).OrderBy(user => user.Name)
+        .Where(user => user.IsActive && user.Role == Roles.Agent && (settings.DemoEnabled || !user.IsDemo)).OrderBy(user => user.Name)
         .Select(user => new AgentView(user.Id, user.Name)).ToListAsync(ct);
 
     [HttpGet("{id:int}")]
@@ -165,8 +170,7 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
     public async Task<IActionResult> Metrics(CancellationToken ct)
     {
         var query = VisibleTickets();
-        var average = await query.Where(ticket => ticket.ResolvedAt.HasValue)
-            .AverageAsync(ticket => (double?)EF.Functions.DateDiffMinute(ticket.CreatedAt, ticket.ResolvedAt!.Value), ct);
+        var average = await query.AverageAsync(ticket => ticket.ResolvedDurationSeconds / 60.0, ct);
         var categories = await query.GroupBy(ticket => ticket.Category)
             .Select(group => new { category = group.Key, count = group.Count() }).ToListAsync(ct);
         var decisions = await query.Where(ticket => ticket.SuggestionDecision != null).GroupBy(ticket => ticket.SuggestionDecision)
@@ -199,8 +203,11 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
             .Where(item => item.Id == evidenceId)
             .Select(item => new { item.Content, item.ContentType, item.FileName }).SingleOrDefaultAsync(ct);
         if (evidence is null) return NotFound();
-        return download ? File(evidence.Content, evidence.ContentType, evidence.FileName) :
-            File(evidence.Content, evidence.ContentType);
+        if (download) return File(evidence.Content, evidence.ContentType, evidence.FileName);
+        var disposition = new ContentDispositionHeaderValue("inline");
+        disposition.SetHttpFileName(evidence.FileName);
+        Response.GetTypedHeaders().ContentDisposition = disposition;
+        return File(evidence.Content, evidence.ContentType);
     }
 
     private async Task<ActionResult<TicketDetail>> CreateCore(string title, string description,
@@ -258,7 +265,7 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
             DeskUser? assignee = null;
             if (input.AssigneeId is int assigneeId)
             {
-                assignee = await db.Users.SingleOrDefaultAsync(user => user.Id == assigneeId && user.Role == Roles.Agent &&
+                assignee = await db.Users.SingleOrDefaultAsync(user => user.Id == assigneeId && user.IsActive && user.Role == Roles.Agent &&
                     (settings.DemoEnabled || !user.IsDemo), ct);
                 if (assignee is null) return Problem(statusCode: 400, title: "The assignee must be a support agent.");
             }
@@ -279,7 +286,10 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
         }
         if (changes.Count == 0) return (await ReadDetail(id, ct))!;
         if (ticket.Status != input.Status)
+        {
             ticket.ResolvedAt = input.Status == TicketStatus.Resolved ? DateTime.UtcNow : null;
+            ticket.ResolvedDurationSeconds = (ticket.ResolvedAt - ticket.CreatedAt)?.TotalSeconds;
+        }
         ticket.Status = input.Status;
         ticket.Priority = input.Priority;
         ticket.Category = input.Category;

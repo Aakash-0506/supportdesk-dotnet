@@ -4,11 +4,15 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Data.SqlClient;
+using Microsoft.Data.Sqlite;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace SupportDesk.Tests;
@@ -102,7 +106,8 @@ public sealed class TicketTests
         Assert.Equal(HttpStatusCode.Forbidden, (await employee.PostAsync(issuePath, null)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync("/api/session",
             new { email = "test-admin@example.test", password = "fixture-password-admin" })).StatusCode);
-        var issued = await admin.PostAsync(issuePath, null);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsync(issuePath, null)).StatusCode);
+        var issued = await SendProtected(admin, HttpMethod.Post, issuePath);
         Assert.Equal(HttpStatusCode.OK, issued.StatusCode);
         var token = (await Json(issued)).GetProperty("token").GetString();
         const string newPassword = "fixture-password-replacement";
@@ -113,6 +118,130 @@ public sealed class TicketTests
         Assert.Equal(HttpStatusCode.OK, (await employee.PostAsJsonAsync("/api/session", new { email, password = newPassword })).StatusCode);
     }
 
+    [Fact]
+    public async Task BareNumbersMatchErrorTextAndExactTicketIds()
+    {
+        using var factory = new TestApp();
+        using var owner = await SignIn(factory, "employee");
+        var first = await Create(owner);
+        var firstId = first.GetProperty("id").GetInt32();
+        var statusCode = await Create(owner, $"HR portal reports HTTP 500 and reference code {firstId}");
+        var secondId = statusCode.GetProperty("id").GetInt32();
+        async Task<int[]> Ids(string search)
+        {
+            var result = await Json(await owner.GetAsync("/api/tickets?q=" + Uri.EscapeDataString(search)));
+            return result.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("id").GetInt32()).ToArray();
+        }
+        Assert.Contains(secondId, await Ids("500"));
+        Assert.Equal(new[] { firstId, secondId }, (await Ids(firstId.ToString())).OrderBy(id => id));
+        Assert.Equal(new[] { firstId }, await Ids($"#{firstId}"));
+    }
+
+    [Fact]
+    public async Task ResolutionMetricsUseElapsedTimeAndExcludeReopenedTickets()
+    {
+        using var factory = new TestApp();
+        using var agent = await SignIn(factory, "agent");
+        var created = await Create(agent);
+        var id = created.GetProperty("id").GetInt32();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DeskDb>();
+            foreach (var ticket in await db.Tickets.Where(item => item.ResolvedDurationSeconds != null).ToListAsync())
+                ticket.ResolvedDurationSeconds = null;
+            (await db.Tickets.SingleAsync(item => item.Id == id)).CreatedAt = DateTime.UtcNow.AddSeconds(-5);
+            await db.SaveChangesAsync();
+        }
+        var route = $"/api/tickets/{id}";
+        var resolved = await Json(await agent.PutAsJsonAsync(route, new { revision = created.GetProperty("revision").GetGuid(),
+            status = "Resolved", category = "Network", priority = "Normal" }));
+        var elapsed = (resolved.GetProperty("sla").GetProperty("resolvedAt").GetDateTime() -
+            resolved.GetProperty("createdAt").GetDateTime()).TotalMinutes;
+        var metrics = await Json(await agent.GetAsync("/api/tickets/metrics"));
+        Assert.True(elapsed > 0);
+        Assert.Equal(elapsed, metrics.GetProperty("averageResolutionMinutes").GetDouble(), 6);
+        Assert.Equal(HttpStatusCode.OK, (await agent.PutAsJsonAsync(route, Update(resolved))).StatusCode);
+        metrics = await Json(await agent.GetAsync("/api/tickets/metrics"));
+        Assert.Equal(JsonValueKind.Null, metrics.GetProperty("averageResolutionMinutes").ValueKind);
+    }
+
+    [Fact]
+    public async Task AdministratorCanRevokeDeactivateAndChangeRoleButCannotUseTickets()
+    {
+        using var factory = new TestApp();
+        using var admin = factory.CreateClient();
+        using var user = factory.CreateClient();
+        var account = new { email = "lifecycle@example.test", password = "fixture-password-member", name = "Managed member" };
+        Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync("/api/session",
+            new { email = "test-admin@example.test", password = "fixture-password-admin" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await admin.GetAsync("/api/tickets")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await admin.PostAsJsonAsync("/api/tickets", new { title = "Forbidden", description = "Admin cannot create tickets." })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await admin.PostAsync("/hubs/tickets/negotiate?negotiateVersion=1", null)).StatusCode);
+
+        var registered = await user.PostAsJsonAsync("/api/accounts/register", account);
+        Assert.Equal(HttpStatusCode.Created, registered.StatusCode);
+        var route = $"/api/accounts/{(await Json(registered)).GetProperty("id").GetInt32()}";
+        Assert.Equal(HttpStatusCode.OK, (await user.PostAsJsonAsync("/api/session", account)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PatchAsJsonAsync(route, new { revokeSessions = true })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await SendProtected(admin, HttpMethod.Patch, route, new { revokeSessions = true })).StatusCode);
+        var rejected = await user.GetAsync("/api/session");
+        Assert.Equal(HttpStatusCode.Unauthorized, rejected.StatusCode);
+        Assert.Contains(rejected.Headers.GetValues("Set-Cookie"), cookie => cookie.StartsWith("SupportDesk.Session=;"));
+        Assert.Equal(HttpStatusCode.OK, (await user.PostAsJsonAsync("/api/session", account)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await SendProtected(admin, HttpMethod.Patch, route, new { isActive = false })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await user.GetAsync("/api/session")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await user.PostAsJsonAsync("/api/session", account)).StatusCode);
+        var reactivated = await SendProtected(admin, HttpMethod.Patch, route, new { isActive = true, role = Roles.Agent });
+        Assert.Equal(HttpStatusCode.OK, reactivated.StatusCode);
+        Assert.Equal(Roles.Agent, (await Json(await user.PostAsJsonAsync("/api/session", account))).GetProperty("role").GetString());
+
+        var ticket = await Create(user);
+        var ticketRoute = $"/api/tickets/{ticket.GetProperty("id").GetInt32()}";
+        var assigneeId = (await Json(reactivated)).GetProperty("id").GetInt32();
+        Assert.Equal(HttpStatusCode.OK, (await user.PutAsJsonAsync(ticketRoute, new
+        {
+            revision = ticket.GetProperty("revision").GetGuid(), status = "InProgress", category = "Network", priority = "High", assigneeId
+        })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await SendProtected(admin, HttpMethod.Patch, route, new { role = Roles.Employee })).StatusCode);
+        using var agent = await SignIn(factory, "agent");
+        var unassigned = await Json(await agent.GetAsync(ticketRoute));
+        Assert.Equal(JsonValueKind.Null, unassigned.GetProperty("assigneeId").ValueKind);
+    }
+
+    [Fact]
+    public async Task LoginRehashesAnOlderPasswordAndUniqueEmailsAreEnforcedByTheDatabase()
+    {
+        using var factory = new TestApp();
+        using var client = factory.CreateClient();
+        const string email = "legacy-hash@example.test";
+        const string password = "fixture-password-legacy";
+        var legacyHasher = new PasswordHasher<DeskUser>(Options.Create(new PasswordHasherOptions { CompatibilityMode = PasswordHasherCompatibilityMode.IdentityV2 }));
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DeskDb>();
+            var account = new DeskUser { Email = email, Name = "Legacy account", Role = Roles.Employee };
+            account.PasswordHash = legacyHasher.HashPassword(account, password);
+            db.Users.Add(account);
+            await db.SaveChangesAsync();
+            db.Users.Add(new DeskUser { Email = email, Name = "Duplicate account", Role = Roles.Employee });
+            await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
+        }
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/api/session", new { email, password })).StatusCode);
+        using var read = factory.Services.CreateScope();
+        var saved = await read.ServiceProvider.GetRequiredService<DeskDb>().Users.SingleAsync(user => user.Email == email);
+        Assert.Equal(PasswordVerificationResult.Success, new PasswordHasher<DeskUser>().VerifyHashedPassword(saved, saved.PasswordHash, password));
+    }
+
+    private static async Task<HttpResponseMessage> SendProtected(HttpClient client, HttpMethod method, string path, object? input = null)
+    {
+        var state = await Json(await client.GetAsync("/api/session/antiforgery"));
+        using var request = new HttpRequestMessage(method, path);
+        request.Headers.Add("X-CSRF-Token", state.GetProperty("token").GetString());
+        if (input is not null) request.Content = JsonContent.Create(input);
+        return await client.SendAsync(request);
+    }
+
     private static async Task<HttpClient> SignIn(TestApp factory, string account)
     {
         var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
@@ -121,11 +250,11 @@ public sealed class TicketTests
         return client;
     }
 
-    private static async Task<JsonElement> Create(HttpClient client)
+    private static async Task<JsonElement> Create(HttpClient client, string title = "VPN disconnects")
     {
         using var response = await client.PostAsJsonAsync("/api/tickets", new
         {
-            title = "VPN disconnects", description = "I cannot stay connected during calls."
+            title, description = "I cannot stay connected during calls."
         });
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         return await Json(response);
@@ -140,6 +269,9 @@ public sealed class TicketTests
 
     private sealed class TestApp : WebApplicationFactory<Program>
     {
+        private readonly SqliteConnection sqlite = new("Data Source=:memory:;Foreign Keys=True");
+        private string? sqlConnection;
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseSetting("Demo:Enabled", "true");
@@ -147,14 +279,34 @@ public sealed class TicketTests
             {
                 ["Admin:Email"] = "test-admin@example.test", ["Admin:Password"] = "fixture-password-admin"
             }));
-            var databaseName = Guid.NewGuid().ToString();
+            if (Environment.GetEnvironmentVariable("SUPPORTDESK_TEST_SQLSERVER") is { Length: > 0 } server)
+                sqlConnection = new SqlConnectionStringBuilder(server) { InitialCatalog = "SupportDeskTest_" + Guid.NewGuid().ToString("N") }.ConnectionString;
+            else
+                sqlite.Open();
             builder.ConfigureTestServices(services =>
             {
                 services.RemoveAll<IDbContextOptionsConfiguration<DeskDb>>();
-                services.AddDbContext<DeskDb>(options => options.UseInMemoryDatabase(databaseName));
+                services.AddDbContext<DeskDb>(options =>
+                {
+                    if (sqlConnection is null) options.UseSqlite(sqlite);
+                    else options.UseSqlServer(sqlConnection);
+                });
                 var worker = services.Single(item => item.ImplementationType == typeof(TriageWorker));
                 services.Remove(worker);
             });
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (!disposing) return;
+            sqlite.Dispose();
+            if (sqlConnection is not null)
+            {
+                using var db = new DeskDb(new DbContextOptionsBuilder<DeskDb>().UseSqlServer(sqlConnection).Options);
+                db.Database.EnsureDeleted();
+                sqlConnection = null;
+            }
         }
     }
 }

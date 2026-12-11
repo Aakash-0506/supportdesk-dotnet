@@ -10,6 +10,9 @@ let listRequest = 0;
 let detailRequest = 0;
 let listTimer;
 let slaWarnings = [];
+let liveConnection;
+let liveRetry;
+let sessionEnding = false;
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 function label(value) {
@@ -33,19 +36,21 @@ function message(id, value = '') {
 }
 
 async function api(path, method = 'GET', body, formToken) {
-    const options = { method, cache: 'no-store' };
+    const headers = new Headers();
+    const options = { method, cache: 'no-store', headers };
+    if (formToken) headers.set('X-CSRF-Token', formToken);
     if (body instanceof FormData) {
-        options.headers = { 'X-CSRF-Token': formToken };
         options.body = body;
     } else if (body !== undefined) {
-        options.headers = { 'Content-Type': 'application/json' };
+        headers.set('Content-Type', 'application/json');
         options.body = JSON.stringify(body);
     }
     const response = await fetch(`/api${path}`, options);
     if (!response.ok) {
-        if (response.status === 401 && state.user) {
-            state.user = null;
-            location.replace('/?session=expired');
+        if (response.status === 401 && (state.user || sessionEnding)) {
+            endSession();
+            // Navigation is in progress. Do not render an API failure on the outgoing page.
+            return new Promise(() => {});
         }
         const problem = await response.json().catch(() => null);
         const validation = problem?.errors && Object.values(problem.errors).flat().join(' ');
@@ -277,13 +282,32 @@ function setLive(value, connected = false) {
     el('live-status').classList.toggle('is-live', connected);
 }
 
+function endSession() {
+    if (sessionEnding) return;
+    sessionEnding = true;
+    state.user = null;
+    stopLiveUpdates();
+    location.replace('/?session=expired');
+}
+
+async function stopLiveUpdates() {
+    clearTimeout(liveRetry);
+    liveRetry = undefined;
+    const connection = liveConnection;
+    liveConnection = undefined;
+    await connection?.stop().catch(() => {});
+}
+
 async function startLiveUpdates() {
+    if (liveConnection || !state.user) return;
     if (typeof signalR === 'undefined') {
         setLive('Live updates unavailable');
         return;
     }
     const connection = new signalR.HubConnectionBuilder().withUrl('/hubs/tickets')
         .withAutomaticReconnect([0, 2000, 5000, 10000]).build();
+    liveConnection = connection;
+    connection.on('SessionEnded', endSession);
     let refreshTimer;
     let changedDetailId;
     connection.on('TicketChanged', (id) => {
@@ -313,24 +337,33 @@ async function startLiveUpdates() {
         if (detailDialog.open && !state.dirty && !state.saving && state.detail) openTicket(state.detail.id);
     });
     connection.onclose(async () => {
+        if (!state.user || liveConnection !== connection) return;
         await verifySession();
-        if (state.user) setTimeout(connect, 5000);
+        retry();
     });
 
     async function verifySession() {
         if (state.user) await api('/session').catch(() => {});
     }
 
-    async function connect() {
-        if (!state.user) return;
+    function retry() {
+        if (!state.user || liveConnection !== connection || liveRetry) return;
+        liveRetry = setTimeout(() => {
+            liveRetry = undefined;
+            connect(true);
+        }, 5000);
+    }
+
+    async function connect(reconnecting = false) {
+        if (!state.user || liveConnection !== connection) return;
         try {
             await connection.start();
             setLive('Live updates', true);
-            refreshList();
+            if (reconnecting) refreshList();
         } catch {
             setLive('Reconnecting');
             await verifySession();
-            if (state.user) setTimeout(connect, 5000);
+            retry();
         }
     }
     await connect();
@@ -385,6 +418,7 @@ el('sign-out').addEventListener('click', async () => {
     try { await api('/session', 'DELETE'); }
     catch (error) { if (error.status !== 401) { message('page-message', error.message); return; } }
     state.user = null;
+    await stopLiveUpdates();
     location.reload();
 });
 el('filters').addEventListener('submit', event => { event.preventDefault(); applyFilters(); });
@@ -515,25 +549,48 @@ async function loadAccounts() {
         const accounts = await api('/accounts');
         el('account-list').replaceChildren(...accounts.map(account => {
             const row = document.createElement('li');
-            const button = textElement('button', 'Issue reset code', 'secondary');
-            button.type = 'button';
-            button.addEventListener('click', async () => {
-                button.disabled = true;
-                try {
-                    const reset = await api(`/accounts/${account.id}/reset-token`, 'POST');
-                    message('admin-message', `Reset code for ${account.email}: ${reset.token} · Expires ${dateFormat.format(new Date(reset.expiresAt))}`);
-                } catch (error) {
-                    message('admin-message', error.message);
-                } finally {
-                    button.disabled = false;
-                }
-            });
-            row.append(textElement('span', `${account.name} · ${account.email} · ${account.role}`), button);
+            const status = account.isActive ? 'Active' : 'Inactive';
+            row.append(textElement('span', `${account.name} · ${account.email} · ${account.role} · ${status}`));
+            if (account.isActive) row.append(accountButton('Issue reset code', async () => {
+                const { token } = await api('/session/antiforgery');
+                const reset = await api(`/accounts/${account.id}/reset-token`, 'POST', undefined, token);
+                message('admin-message', `Reset code for ${account.email}: ${reset.token} · Expires ${dateFormat.format(new Date(reset.expiresAt))}`);
+            }));
+            if (account.role !== 'Admin') {
+                const role = document.createElement('select');
+                role.setAttribute('aria-label', `Role for ${account.email}`);
+                role.replaceChildren(new Option('Employee'), new Option('Agent'));
+                role.value = account.role;
+                row.append(role, accountButton('Save role', () => changeAccount(account.id, { role: role.value }, 'Role saved.')),
+                    accountButton(account.isActive ? 'Deactivate' : 'Reactivate', () =>
+                        changeAccount(account.id, { isActive: !account.isActive }, account.isActive ? 'Account deactivated.' : 'Account reactivated.')));
+                if (account.isActive) row.append(accountButton('Revoke sessions', () =>
+                    changeAccount(account.id, { revokeSessions: true }, 'Sessions revoked.')));
+            }
             return row;
         }));
     } catch (error) {
         message('admin-message', error.message);
     }
+}
+
+function accountButton(labelText, action) {
+    const button = textElement('button', labelText, 'secondary');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+        button.disabled = true;
+        try { await action(); }
+        catch (error) { message('admin-message', error.message); }
+        finally { button.disabled = false; }
+    });
+    return button;
+}
+
+async function changeAccount(id, change, confirmation) {
+    const { token } = await api('/session/antiforgery');
+    await api(`/accounts/${id}`, 'PATCH', change, token);
+    message('admin-message', confirmation);
+    await loadAccounts();
 }
 
 el('admin-form').addEventListener('submit', async event => {

@@ -21,12 +21,21 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
       - name: Set isolated SQL Server password
         run: printf 'MSSQL_SA_PASSWORD=Aa1!%s\n' "$(openssl rand -hex 16)" >> "$GITHUB_ENV"
       - run: docker compose config --quiet
       - run: docker compose up --detach --build --wait --wait-timeout 120
       - name: Wait for the app to finish starting
         run: curl --fail --silent --show-error --max-time 5 --retry 30 --retry-delay 2 --retry-all-errors --retry-max-time 75 http://127.0.0.1:5129/healthz
+      - name: Run integration tests against SQL Server
+        run: |
+          db_ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(docker compose ps -q database)")
+          test -n "$db_ip"
+          export SUPPORTDESK_TEST_SQLSERVER="Server=$db_ip;User ID=sa;Password=$MSSQL_SA_PASSWORD;Encrypt=True;TrustServerCertificate=True"
+          dotnet test --configuration Release SupportDesk.Tests/SupportDesk.Tests.csproj
       - if: failure()
         run: docker compose logs
       - if: always()

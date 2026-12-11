@@ -16,6 +16,7 @@ public static class Roles
     public const string Employee = "Employee";
     public const string Agent = "Agent";
     public const string Admin = "Admin";
+    public const string TicketParticipants = Employee + "," + Agent;
 }
 
 public sealed class DeskUser
@@ -26,6 +27,7 @@ public sealed class DeskUser
     public required string Role { get; set; }
     public string PasswordHash { get; set; } = "";
     public bool IsDemo { get; set; }
+    public bool IsActive { get; set; } = true;
     public Guid SessionVersion { get; set; } = Guid.NewGuid();
     public string? ResetTokenHash { get; set; }
     public DateTime? ResetExpiresAt { get; set; }
@@ -51,6 +53,7 @@ public sealed class Ticket
     public SuggestionDecision? SuggestionDecision { get; set; }
     public DateTime? FirstResponseAt { get; set; }
     public DateTime? ResolvedAt { get; set; }
+    public double? ResolvedDurationSeconds { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     public Guid Revision { get; set; } = Guid.NewGuid();
@@ -108,6 +111,7 @@ public sealed class DeskDb(DbContextOptions<DeskDb> options) : DbContext(options
         user.Property(item => item.PasswordHash).HasMaxLength(300);
         user.Property(item => item.ResetTokenHash).HasMaxLength(64);
         user.Property(item => item.SessionVersion).IsConcurrencyToken();
+        user.Property(item => item.IsActive).HasDefaultValue(true);
 
         var ticket = modelBuilder.Entity<Ticket>();
         ticket.Property(item => item.Title).HasMaxLength(120);
@@ -191,6 +195,7 @@ public static class DemoData
             SuggestedCategory = category, SuggestedPriority = priority, SuggestedSummary = title, TriageSource = TriageSource.Demo,
             FirstResponseAt = status == TicketStatus.Open ? null : at.AddMinutes(1),
             ResolvedAt = status == TicketStatus.Resolved ? at.AddMinutes(20) : null,
+            ResolvedDurationSeconds = status == TicketStatus.Resolved ? 20 * 60 : null,
             CreatedAt = at, UpdatedAt = at,
             Activity = [new TicketActivity { Actor = owner.Name, Message = "Submitted the ticket.", At = at }]
         };

@@ -165,6 +165,7 @@ test('SupportDesk ticket evidence, authorisation, triage, and local load', async
         const view = await agent.request(evidenceRoute);
         assert.equal(view.status, 200);
         assert.equal(view.headers.get('content-type'), 'image/png');
+        assert.match(view.headers.get('content-disposition'), /inline;.*vpn-error\.png/);
         assert.match(view.headers.get('cache-control'), /no-store/);
         assert.equal(view.headers.get('x-content-type-options'), 'nosniff');
         const image = Buffer.from(await view.arrayBuffer());

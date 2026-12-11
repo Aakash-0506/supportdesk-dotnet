@@ -149,6 +149,7 @@ dialog::backdrop { background: #10251db3; }
 .admin-form { max-width: 32rem; margin: 1rem 0; }
 .account-list { list-style: none; padding: 0; }
 .account-list li { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; margin-top: .6rem; }
+.account-list select { width: auto; }
 #admin-message { overflow-wrap: anywhere; }
 .edit-form > .actions { grid-column: 1 / -1; }
 .activity { border-top: 1px solid var(--line); padding-top: .8rem; margin-top: 1rem; }
