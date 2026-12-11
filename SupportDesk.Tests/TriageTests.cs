@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -84,6 +85,63 @@ public sealed class TriageTests
             NullLogger<TriageWorker>.Instance);
         await worker.StartAsync(default);
         await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public async Task ProviderReceivesOnlyBoundedRedactedLogExcerptsWhenEnabled()
+    {
+        const string diagnostic = "System.TimeoutException: waiting for the VPN tunnel";
+        const string sensitive = "Authorization: Bearer example-auth-value\npassword=\"example-password-value\"\n" +
+            "client_secret=example-client-secret;AccountKey=example-account-key\n" +
+            "AWS_SECRET_ACCESS_KEY=example-aws-key\n{\"Cookie\":\"example-cookie-value\"}\n" +
+            "url=https://support:example-url-password@example.test/path\n";
+        var logs = new[] { Encoding.UTF8.GetBytes(new string('x', 5000) + "\n" + sensitive + diagnostic) };
+        foreach (var allowLogs in new[] { false, true })
+        {
+            using var client = new HttpClient(new TestHandler(async (request, ct) =>
+            {
+                using var body = await request.Content!.ReadFromJsonAsync<JsonDocument>(ct);
+                var input = body!.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!;
+                using var fields = JsonDocument.Parse(input);
+                var excerpt = fields.RootElement.GetProperty("logExcerpt").GetString();
+                Assert.DoesNotContain("example-description-secret", input);
+                if (allowLogs)
+                {
+                    Assert.NotNull(excerpt);
+                    Assert.True(excerpt.Length <= 4096);
+                    Assert.Contains(diagnostic, excerpt);
+                    Assert.Contains("[REDACTED]", excerpt);
+                    Assert.DoesNotContain("example-", excerpt);
+                }
+                else
+                {
+                    Assert.Null(excerpt);
+                }
+                return Response(JsonSerializer.Serialize(new { category = "Network", priority = "Normal",
+                    summary = "VPN timeout", logFinding = "The stack trace reports a timeout." }));
+            }));
+            var engine = new TriageEngine(client, Options.Create(new TriageOptions
+            {
+                Mode = "OpenAI", ApiKey = "fixture", Model = "fixture", Endpoint = "http://localhost/fixture",
+                IncludeLogExcerpts = allowLogs
+            }), NullLogger<TriageEngine>.Instance);
+            var suggestion = await engine.SuggestAsync("VPN issue", "password=example-description-secret", default, logs);
+            Assert.NotNull(suggestion);
+            Assert.Equal(allowLogs ? "The stack trace reports a timeout." : null, suggestion.LogFinding);
+        }
+    }
+
+    [Fact]
+    public async Task DemoCanDraftAndRecognizeALogWithoutCallingAProvider()
+    {
+        using var client = new HttpClient(new TestHandler((_, _) => throw new InvalidOperationException()));
+        var engine = Engine(client, "Demo");
+        var suggestion = await engine.SuggestAsync("VPN issue", "The network fails.", default,
+            [Encoding.UTF8.GetBytes("System.NullReferenceException: an object was null")]);
+        Assert.Contains("null-reference", suggestion!.LogFinding);
+        var draft = await engine.DraftReplyAsync("VPN issue", "The network fails.", ["It happens every day."], default);
+        Assert.Equal(TriageSource.Demo, draft!.Source);
+        Assert.Contains("connection drops", draft.Reply);
     }
 
     private sealed class NoDbScope : IServiceScopeFactory

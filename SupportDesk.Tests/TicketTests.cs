@@ -233,6 +233,109 @@ public sealed class TicketTests
         Assert.Equal(PasswordVerificationResult.Success, new PasswordHasher<DeskUser>().VerifyHashedPassword(saved, saved.PasswordHash, password));
     }
 
+    [Fact]
+    public async Task ProvisionRequiresAdministratorAndFormToken()
+    {
+        using var factory = new TestApp();
+        using var admin = await SignInAdmin(factory);
+        using var employee = await SignIn(factory, "employee");
+        var input = new { name = "New agent", email = "provision@example.test", password = "fixture-password-agent", role = "Agent" };
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendProtected(employee, HttpMethod.Post, "/api/accounts", input)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/accounts", input)).StatusCode);
+        var provisioned = await SendProtected(admin, HttpMethod.Post, "/api/accounts", input);
+        Assert.Equal(HttpStatusCode.Created, provisioned.StatusCode);
+        Assert.Equal("Agent", (await Json(provisioned)).GetProperty("role").GetString());
+    }
+
+    [Fact]
+    public async Task LoginLockoutAppliesToOneAccountAndClearsAfterCooldown()
+    {
+        using var factory = new TestApp();
+        using var client = factory.CreateClient();
+        const string email = "employee@supportdesk.local";
+        for (var attempt = 0; attempt < 5; attempt++)
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/session",
+                new { email, password = "fixture-wrong-password" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/session",
+            new { email, password = "SupportDesk!123" })).StatusCode);
+        using var other = await SignIn(factory, "employee2");
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<DeskDb>();
+        var account = await db.Users.AsNoTracking().SingleAsync(item => item.Email == email);
+        Assert.Equal(5, account.FailedLoginCount);
+        Assert.True(account.LockedUntil > DateTime.UtcNow.AddMinutes(14));
+        await db.Users.Where(item => item.Id == account.Id).ExecuteUpdateAsync(update =>
+            update.SetProperty(item => item.LockedUntil, DateTime.UtcNow.AddSeconds(-1)));
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/api/session",
+            new { email, password = "SupportDesk!123" })).StatusCode);
+        var recovered = await db.Users.AsNoTracking().SingleAsync(item => item.Id == account.Id);
+        Assert.Equal(0, recovered.FailedLoginCount);
+        Assert.Null(recovered.LockedUntil);
+    }
+
+    [Fact]
+    public async Task DraftUsesPublicThreadAndDoesNotCreateAComment()
+    {
+        var handler = new DraftFixture();
+        using var factory = new TestApp(handler);
+        using var employee = await SignIn(factory, "employee");
+        using var agent = await SignIn(factory, "agent");
+        var ticket = await Create(employee, "VPN disconnects during calls");
+        var route = $"/api/tickets/{ticket.GetProperty("id").GetInt32()}";
+        Assert.Equal(HttpStatusCode.Created, (await employee.PostAsJsonAsync(route + "/comments",
+            new { body = "Public follow-up: disconnects after 10 minutes. api_key=synthetic-secret" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await agent.PostAsJsonAsync(route + "/comments",
+            new { body = "Internal note must never be sent", isInternalNote = true })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendProtected(employee, HttpMethod.Post, route + "/ai-draft")).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await agent.PostAsync(route + "/ai-draft", null)).StatusCode);
+        var result = await SendProtected(agent, HttpMethod.Post, route + "/ai-draft");
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        var draft = await Json(result);
+        Assert.Equal("Please share when the VPN disconnects.", draft.GetProperty("reply").GetString());
+        Assert.Equal("Ai", draft.GetProperty("source").GetString());
+        Assert.Contains("Public follow-up", handler.ProviderInput);
+        Assert.Contains("[REDACTED]", handler.ProviderInput);
+        Assert.DoesNotContain("synthetic-secret", handler.ProviderInput);
+        Assert.DoesNotContain("Internal note", handler.ProviderInput);
+        Assert.Equal(2, (await Json(await agent.GetAsync(route))).GetProperty("comments").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task SimilarTicketsReturnsOnlyResolvedMatchesAndPublicClosingReply()
+    {
+        using var factory = new TestApp();
+        using var employee = await SignIn(factory, "employee");
+        using var agent = await SignIn(factory, "agent");
+        var target = await Create(employee, "VPN connection drops during calls");
+        var peer = await Create(employee, "VPN connection drops on Wi-Fi");
+        var open = await Create(employee, "VPN connection drops in the evening");
+        var peerId = peer.GetProperty("id").GetInt32();
+        var peerPath = $"/api/tickets/{peerId}";
+        Assert.Equal(HttpStatusCode.Created, (await agent.PostAsJsonAsync(peerPath + "/comments", new { body = "Public closing reply" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await agent.PostAsJsonAsync(peerPath + "/comments",
+            new { body = "Private closing note", isInternalNote = true })).StatusCode);
+        var latest = await Json(await agent.GetAsync(peerPath));
+        Assert.Equal(HttpStatusCode.OK, (await agent.PutAsJsonAsync(peerPath, new
+        {
+            revision = latest.GetProperty("revision").GetGuid(), status = "Resolved", category = "Network", priority = "Normal"
+        })).StatusCode);
+        var route = $"/api/tickets/{target.GetProperty("id").GetInt32()}/similar";
+        Assert.Equal(HttpStatusCode.Forbidden, (await employee.GetAsync(route)).StatusCode);
+        var results = (await Json(await agent.GetAsync(route))).EnumerateArray().ToArray();
+        Assert.DoesNotContain(results, result => result.GetProperty("id").GetInt32() == open.GetProperty("id").GetInt32());
+        Assert.Equal("Public closing reply", Assert.Single(results, result => result.GetProperty("id").GetInt32() == peerId)
+            .GetProperty("closingReply").GetString());
+    }
+
+    private static async Task<HttpClient> SignInAdmin(TestApp factory)
+    {
+        var client = factory.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/session",
+            new { email = "test-admin@example.test", password = "fixture-password-admin" });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return client;
+    }
+
     private static async Task<HttpResponseMessage> SendProtected(HttpClient client, HttpMethod method, string path, object? input = null)
     {
         var state = await Json(await client.GetAsync("/api/session/antiforgery"));
@@ -267,7 +370,25 @@ public sealed class TicketTests
 
     private static Task<JsonElement> Json(HttpResponseMessage response) => response.Content.ReadFromJsonAsync<JsonElement>();
 
-    private sealed class TestApp : WebApplicationFactory<Program>
+    private sealed class DraftFixture : HttpMessageHandler
+    {
+        public string ProviderInput { get; private set; } = "";
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            using var body = await request.Content!.ReadFromJsonAsync<JsonDocument>(cancellationToken);
+            var root = body!.RootElement;
+            Assert.Equal("ticket_reply", root.GetProperty("response_format").GetProperty("json_schema").GetProperty("name").GetString());
+            ProviderInput = root.GetProperty("messages")[1].GetProperty("content").GetString()!;
+            var content = JsonSerializer.Serialize(new { reply = "Please share when the VPN disconnects." });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new { choices = new[] { new { message = new { content } } } })
+            };
+        }
+    }
+
+    private sealed class TestApp(DraftFixture? provider = null) : WebApplicationFactory<Program>
     {
         private readonly SqliteConnection sqlite = new("Data Source=:memory:;Foreign Keys=True");
         private string? sqlConnection;
@@ -277,7 +398,9 @@ public sealed class TicketTests
             builder.UseSetting("Demo:Enabled", "true");
             builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Admin:Email"] = "test-admin@example.test", ["Admin:Password"] = "fixture-password-admin"
+                ["Admin:Email"] = "test-admin@example.test", ["Admin:Password"] = "fixture-password-admin",
+                ["Triage:Mode"] = provider is null ? "Demo" : "OpenAI",
+                ["Triage:Endpoint"] = "http://localhost/fixture", ["Triage:ApiKey"] = "fixture"
             }));
             if (Environment.GetEnvironmentVariable("SUPPORTDESK_TEST_SQLSERVER") is { Length: > 0 } server)
                 sqlConnection = new SqlConnectionStringBuilder(server) { InitialCatalog = "SupportDeskTest_" + Guid.NewGuid().ToString("N") }.ConnectionString;
@@ -293,6 +416,7 @@ public sealed class TicketTests
                 });
                 var worker = services.Single(item => item.ImplementationType == typeof(TriageWorker));
                 services.Remove(worker);
+                if (provider is not null) services.AddHttpClient<TriageEngine>().ConfigurePrimaryHttpMessageHandler(() => provider);
             });
         }
 

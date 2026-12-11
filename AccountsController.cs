@@ -36,6 +36,7 @@ public sealed class AccountsController(DeskDb db, IPasswordHasher<DeskUser> hash
 
     [HttpPost]
     [Authorize(Roles = Roles.Admin)]
+    [ValidateAntiForgeryToken]
     [Consumes("application/json")]
     public Task<IActionResult> Provision(AccountInput input, CancellationToken ct)
     {
@@ -103,7 +104,7 @@ public sealed class AccountsController(DeskDb db, IPasswordHasher<DeskUser> hash
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException) { return ConcurrentChange(); }
         await events.SessionEndedAsync(user.Id, priorVersion);
-        foreach (var ticket in removedAssignments) await events.ChangedAsync(ticket);
+        await events.ChangedAsync(removedAssignments);
         return ViewOf(user);
     }
 
@@ -124,6 +125,8 @@ public sealed class AccountsController(DeskDb db, IPasswordHasher<DeskUser> hash
         user.SessionVersion = Guid.NewGuid();
         user.ResetTokenHash = null;
         user.ResetExpiresAt = null;
+        user.FailedLoginCount = 0;
+        user.LockedUntil = null;
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException) { return Problem(statusCode: 400, title: "The reset code has already been used."); }
         await events.SessionEndedAsync(user.Id, priorVersion);

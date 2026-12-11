@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
@@ -46,7 +47,9 @@ public sealed record ActivityView(string Actor, string Message, DateTime At);
 public sealed record EvidenceView(int Id, string FileName, string ContentType, int SizeBytes);
 public sealed record CommentView(int Id, string Author, string Body, bool IsInternalNote, DateTime At);
 public sealed record SlaView(DateTime ResponseDueAt, DateTime ResolutionDueAt, DateTime? FirstResponseAt, DateTime? ResolvedAt);
-public sealed record SuggestionView(TicketCategory Category, TicketPriority Priority, string Summary, TriageSource Source);
+public sealed record SuggestionView(TicketCategory Category, TicketPriority Priority, string Summary, TriageSource Source,
+    string? LogFinding = null);
+public sealed record SimilarTicketView(int Id, string Title, TicketCategory Category, string? ClosingReply);
 public sealed record TicketDetail(int Id, string Title, string Description, TicketStatus Status,
     TicketCategory Category, TicketPriority Priority, string Employee, int? AssigneeId, string? Assignee,
     TriageStatus TriageStatus, SuggestionView? Suggestion, DateTime CreatedAt, DateTime UpdatedAt,
@@ -136,6 +139,54 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
         var detail = await ReadDetail(id, ct);
         if (detail is null) return NotFound();
         return detail;
+    }
+
+    [HttpPost("{id:int}/ai-draft")]
+    [Authorize(Roles = Roles.Agent)]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting("DraftRequests")]
+    public async Task<ActionResult<DraftReplyView>> Draft(int id, [FromServices] TriageEngine engine, CancellationToken ct)
+    {
+        var ticket = await VisibleTickets().Where(item => item.Id == id)
+            .Select(item => new { item.Title, item.Description }).SingleOrDefaultAsync(ct);
+        if (ticket is null) return NotFound();
+        if (triage.Value.Mode == "Manual") return Problem(statusCode: 409, title: "Draft replies are disabled in Manual mode.");
+
+        var replies = await db.Comments.AsNoTracking().Where(item => item.TicketId == id && !item.IsInternalNote)
+            .OrderByDescending(item => item.Id).Take(12).Select(item => item.Body).ToListAsync(ct);
+        replies.Reverse();
+        var result = await engine.DraftReplyAsync(ticket.Title, ticket.Description, replies, ct);
+        return result is null ? Problem(statusCode: 503, title: "A draft could not be generated. You can still write a reply.") : result;
+    }
+
+    [HttpGet("{id:int}/similar")]
+    [Authorize(Roles = Roles.Agent)]
+    public async Task<ActionResult<IReadOnlyList<SimilarTicketView>>> Similar(int id, CancellationToken ct)
+    {
+        var ticket = await VisibleTickets().Where(item => item.Id == id)
+            .Select(item => new { item.Title, item.Category }).SingleOrDefaultAsync(ct);
+        if (ticket is null) return NotFound();
+
+        var terms = Regex.Matches(ticket.Title.ToLowerInvariant(), @"[\p{L}\p{N}]{3,}").Select(match => match.Value)
+            .Where(term => term is not ("the" or "and" or "with" or "from" or "issue" or "error" or "ticket" or "when" or "for"))
+            .Distinct().OrderByDescending(term => term.Length).Take(5).ToArray();
+        var candidates = await db.Tickets.AsNoTracking().Where(item => item.Id != id && item.Status == TicketStatus.Resolved &&
+                ((ticket.Category != TicketCategory.Other && item.Category == ticket.Category) ||
+                 terms.Any(term => item.Title.ToLower().Contains(term))))
+            .OrderByDescending(item => item.UpdatedAt).ThenByDescending(item => item.Id).Take(40)
+            .Select(item => new { item.Id, item.Title, item.Category }).ToListAsync(ct);
+        var ranked = candidates.OrderByDescending(item => terms.Count(term =>
+                item.Title.Contains(term, StringComparison.OrdinalIgnoreCase)))
+            .ThenByDescending(item => item.Category == ticket.Category)
+            .Take(5).Select(item => item.Id).ToArray();
+        if (ranked.Length == 0) return Ok(Array.Empty<SimilarTicketView>());
+
+        var results = await db.Tickets.AsNoTracking().Where(item => ranked.Contains(item.Id))
+            .Select(item => new SimilarTicketView(item.Id, item.Title, item.Category,
+                item.Comments.Where(comment => !comment.IsInternalNote && (item.ResolvedAt == null || comment.At <= item.ResolvedAt))
+                    .OrderByDescending(comment => comment.At).ThenByDescending(comment => comment.Id)
+                    .Select(comment => comment.Body).FirstOrDefault())).ToDictionaryAsync(item => item.Id, ct);
+        return Ok(ranked.Where(results.ContainsKey).Select(id => results[id]).ToArray());
     }
 
     [HttpPost("{id:int}/comments")]
@@ -347,7 +398,7 @@ public sealed class TicketsController(DeskDb db, TicketEvents events, IOptions<T
             .OrderBy(item => item.Id).Select(item => new CommentView(item.Id, item.Author, item.Body, item.IsInternalNote, item.At)).ToListAsync(ct);
         var suggestion = isAgent && ticket.SuggestedCategory is TicketCategory category &&
             ticket.SuggestedPriority is TicketPriority priority && ticket.TriageSource is TriageSource source
-            ? new SuggestionView(category, priority, ticket.SuggestedSummary!, source)
+            ? new SuggestionView(category, priority, ticket.SuggestedSummary!, source, ticket.SuggestedLogFinding)
             : null;
         return new TicketDetail(ticket.Id, ticket.Title, ticket.Description, ticket.Status, ticket.Category,
             ticket.Priority, ticket.Employee.Name, ticket.AssigneeId, ticket.Assignee?.Name, ticket.TriageStatus,

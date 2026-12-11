@@ -28,6 +28,8 @@ public sealed class DeskUser
     public string PasswordHash { get; set; } = "";
     public bool IsDemo { get; set; }
     public bool IsActive { get; set; } = true;
+    public int FailedLoginCount { get; set; }
+    public DateTime? LockedUntil { get; set; }
     public Guid SessionVersion { get; set; } = Guid.NewGuid();
     public string? ResetTokenHash { get; set; }
     public DateTime? ResetExpiresAt { get; set; }
@@ -49,6 +51,7 @@ public sealed class Ticket
     public TicketCategory? SuggestedCategory { get; set; }
     public TicketPriority? SuggestedPriority { get; set; }
     public string? SuggestedSummary { get; set; }
+    public string? SuggestedLogFinding { get; set; }
     public TriageSource? TriageSource { get; set; }
     public SuggestionDecision? SuggestionDecision { get; set; }
     public DateTime? FirstResponseAt { get; set; }
@@ -117,6 +120,7 @@ public sealed class DeskDb(DbContextOptions<DeskDb> options) : DbContext(options
         ticket.Property(item => item.Title).HasMaxLength(120);
         ticket.Property(item => item.Description).HasMaxLength(4000);
         ticket.Property(item => item.SuggestedSummary).HasMaxLength(360);
+        ticket.Property(item => item.SuggestedLogFinding).HasMaxLength(360);
         ticket.Property(item => item.Revision).IsConcurrencyToken();
         ticket.HasOne(item => item.Employee).WithMany().HasForeignKey(item => item.EmployeeId)
             .OnDelete(DeleteBehavior.Restrict);

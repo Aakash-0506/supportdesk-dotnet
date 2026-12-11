@@ -45,6 +45,8 @@ From this directory, set an `MSSQL_SA_PASSWORD` environment variable with a SQL 
 
 In Compose, set `SUPPORTDESK_ADMIN_EMAIL` and `SUPPORTDESK_ADMIN_PASSWORD` to initialize the administrator. In **Account management**, admins can provision employees and agents, change their roles, deactivate or reactivate accounts, revoke sessions, and issue single-use reset codes valid for 30 minutes. Changing an account's role or status revokes its existing sessions. Deactivation or demotion also releases the agent's unresolved assignments. Users enter their reset code through **Use a reset code** on the sign-in screen. Leave demo disabled in a shared deployment and supply HTTPS through Kestrel or a trusted proxy.
 
+Five incorrect sign-in attempts lock that account for 15 minutes. A successful password reset clears the lock. The existing IP rate limit still applies to sign-in requests.
+
 ### Database migrations
 
 Startup runs EF Core migrations. The upgrade recognizes the original SupportDesk tables and records the baseline before applying the new schema. Existing tickets and attachments remain in place. To scaffold future migrations, run `dotnet tool restore` and `dotnet ef migrations add MigrationName` from this directory. [EF Core migrations documentation](https://learn.microsoft.com/en-us/ef/core/managing-schemas/migrations/managing)
@@ -54,6 +56,10 @@ Startup runs EF Core migrations. The upgrade recognizes the original SupportDesk
 The default `Demo` mode uses local keyword rules and displays **Demo suggestion** in the dashboard. OpenAI mode sends ticket titles and descriptions to the configured provider. Use synthetic tickets for portfolio demonstrations.
 
 The AI suggests a category, priority and short summary in the support agent's ticket view. It leaves the ticket's actual fields alone until an agent saves a decision. Screenshots are available to the person resolving the ticket and are excluded from the AI request.
+
+Agents can use **Draft reply** to generate an editable response from the ticket and its latest public replies. The draft stays in the reply box until an agent posts it. OpenAI requests omit internal notes and redact common secret patterns in the input. The **Similar resolved tickets** panel searches titles and categories and shows the last public reply before resolution when one is available.
+
+Demo mode recognizes common exception patterns in attached text logs locally. For OpenAI analysis, explicitly enable `Triage__IncludeLogExcerpts=true` to send up to 4,096 characters of redacted `.log` or `.txt` excerpts as part of triage. Review logs for sensitive data before attaching them. Log analysis can suggest a clue from a stack trace for agents to check.
 
 From the project folder, store the key in .NET user secrets for development. These PowerShell commands read it without echoing or adding it to command history:
 
@@ -96,6 +102,8 @@ Post a public reply and an agent-only note while both sessions are open. The fir
 | `POST /api/tickets` | Create a JSON ticket or upload multipart `title`, `description`, and optional `evidence` files with `X-CSRF-Token` | Signed in |
 | `GET /api/tickets/{id}` | Read ticket, conversation, SLA deadlines, and activity | Owner or agent |
 | `POST /api/tickets/{id}/comments` | Post a public reply or an agent-only note | Owner or agent, notes are agent-only |
+| `POST /api/tickets/{id}/ai-draft` | Generate an unsent draft from the ticket and public conversation with `X-CSRF-Token` | Agent |
+| `GET /api/tickets/{id}/similar` | Find similar resolved tickets and their last public replies before resolution | Agent |
 | `GET /api/tickets/{id}/evidence/{evidenceId}` | Open a private attachment. Add `?download=true` to save it. | Owner or agent |
 | `PUT /api/tickets/{id}` | Update `status`, `category`, `priority`, and `assigneeId` with the current `revision` | Agent |
 | `GET /api/tickets/agents` | List valid assignees | Agent |

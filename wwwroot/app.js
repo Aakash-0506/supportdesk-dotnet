@@ -177,6 +177,12 @@ async function openTicket(id) {
 }
 
 function renderDetail(ticket) {
+    if (state.detail?.id !== ticket.id) {
+        el('similar-tickets').open = false;
+        el('similar-list').replaceChildren();
+        message('similar-status');
+        message('draft-status');
+    }
     state.detail = ticket;
     state.dirty = false;
     state.reviewSuggestion = false;
@@ -193,6 +199,8 @@ function renderDetail(ticket) {
     renderEvidence(ticket);
     renderComments(ticket.comments ?? []);
     el('internal-note-field').hidden = !isAgent;
+    el('draft-reply').hidden = !isAgent || !state.user.triageEnabled;
+    el('similar-tickets').hidden = !isAgent;
     el('detail-badges').replaceChildren(badge(ticket.status), badge(ticket.priority), badge(ticket.category));
     el('activity-list').replaceChildren(...ticket.activity.map(entry => {
         const row = textElement('li', `${entry.actor} · ${entry.message}`);
@@ -262,6 +270,7 @@ function renderEvidence(ticket) {
 
 function renderTriage(ticket) {
     const suggestion = ticket.suggestion;
+    message('log-finding', suggestion?.logFinding ? `Log finding: ${suggestion.logFinding}` : '');
     el('use-suggestion').hidden = !suggestion;
     el('retry-triage').hidden = ticket.triageStatus !== 'ManualReview' || !state.user.triageEnabled;
     el('triage-badges').replaceChildren();
@@ -502,6 +511,67 @@ el('retry-triage').addEventListener('click', () =>
 el('reload-detail').addEventListener('click', () => openTicket(state.detail.id));
 detailDialog.addEventListener('close', () => { detailRequest++; state.detail = null; el('comment-form').reset(); });
 
+el('draft-reply').addEventListener('click', async event => {
+    if (!state.detail) return;
+    const id = state.detail.id;
+    const form = el('comment-form');
+    const body = form.elements.body;
+    if (body.value.trim()) {
+        message('draft-status', 'Post or clear your current reply first.');
+        return;
+    }
+    const button = event.currentTarget;
+    button.disabled = true;
+    message('draft-status', 'Preparing a draft…');
+    try {
+        const { token } = await api('/session/antiforgery');
+        const draft = await api(`/tickets/${id}/ai-draft`, 'POST', undefined, token);
+        if (!detailDialog.open || state.detail?.id !== id) return;
+        if (body.value.trim()) {
+            message('draft-status', 'Your reply was kept. Clear it before drafting again.');
+            return;
+        }
+        body.value = draft.reply;
+        form.elements.isInternalNote.checked = false;
+        message('draft-status', draft.source === 'Ai' ? 'AI draft. Review and edit before posting.' :
+            'Demo draft. Review and edit before posting.');
+        body.focus();
+    } catch (error) {
+        if (state.detail?.id === id) message('draft-status', error.message);
+    } finally {
+        button.disabled = false;
+    }
+});
+
+el('similar-tickets').addEventListener('toggle', async event => {
+    if (!event.currentTarget.open || !state.detail) return;
+    const id = state.detail.id;
+    message('similar-status', 'Finding similar resolved tickets…');
+    try {
+        const matches = await api(`/tickets/${id}/similar`);
+        if (!detailDialog.open || state.detail?.id !== id) return;
+        el('similar-list').replaceChildren(...matches.map(ticket => {
+            const item = document.createElement('li');
+            const open = textElement('button', `#${ticket.id} ${ticket.title}`, 'ticket-link');
+            open.type = 'button';
+            open.addEventListener('click', () => {
+                if (el('comment-form').elements.body.value.trim()) {
+                    message('similar-status', 'Post or clear your unsent reply before opening another ticket.');
+                    return;
+                }
+                el('comment-form').reset();
+                openTicket(ticket.id);
+            });
+            item.append(open);
+            if (ticket.closingReply) item.append(textElement('p', ticket.closingReply));
+            return item;
+        }));
+        message('similar-status', matches.length ? '' : 'No similar resolved tickets found.');
+    } catch (error) {
+        if (state.detail?.id === id) message('similar-status', error.message);
+    }
+});
+
 el('comment-form').addEventListener('submit', async event => {
     event.preventDefault();
     if (!state.detail || state.saving) return;
@@ -518,6 +588,7 @@ el('comment-form').addEventListener('submit', async event => {
         await api(`/tickets/${id}/comments`, 'POST', { body: form.elements.body.value,
             isInternalNote: state.user.role === 'Agent' && form.elements.isInternalNote.checked });
         form.reset();
+        message('draft-status');
         if (detailDialog.open && state.detail?.id === id) await openTicket(id);
         scheduleListRefresh();
     } catch (error) {
@@ -599,7 +670,8 @@ el('admin-form').addEventListener('submit', async event => {
     const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
     try {
-        await api('/accounts', 'POST', Object.fromEntries(new FormData(form)));
+        const { token } = await api('/session/antiforgery');
+        await api('/accounts', 'POST', Object.fromEntries(new FormData(form)), token);
         form.reset();
         message('admin-message', 'Account created.');
         await loadAccounts();

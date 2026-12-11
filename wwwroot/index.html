@@ -158,6 +158,7 @@
     <button type="button" id="reload-detail" class="secondary" hidden>Reload ticket</button>
     <section id="triage-panel" class="triage-panel" hidden>
       <h3 id="triage-title">Triage suggestion</h3><p id="triage-description"></p>
+      <p id="log-finding" hidden></p>
       <div id="triage-badges" class="actions"></div>
       <button type="button" id="use-suggestion" class="secondary" hidden>Use suggestion</button>
       <button type="button" id="retry-triage" class="secondary" hidden>Retry triage</button>
@@ -175,9 +176,15 @@
       <form id="comment-form" class="stack">
         <label>Reply<textarea name="body" rows="3" maxlength="2000" required></textarea></label>
         <label id="internal-note-field" class="check" hidden><input type="checkbox" name="isInternalNote">Agent-only note</label>
-        <div class="actions"><button type="submit" class="primary">Post message</button></div>
+        <div class="actions"><button type="submit" class="primary">Post message</button><button id="draft-reply" type="button" class="secondary" hidden>Draft reply</button></div>
+        <p id="draft-status" class="muted" role="status" hidden></p>
       </form>
     </section>
+    <details id="similar-tickets" class="activity" hidden>
+      <summary>Similar resolved tickets</summary>
+      <p id="similar-status" class="muted" role="status" hidden></p>
+      <ul id="similar-list" class="comments"></ul>
+    </details>
     <section class="activity"><h3>Activity</h3><ol id="activity-list"></ol></section>
   </dialog>
 </body>

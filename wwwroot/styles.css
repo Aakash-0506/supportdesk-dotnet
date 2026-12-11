@@ -143,6 +143,8 @@ dialog::backdrop { background: #10251db3; }
 .comments li { border: 1px solid var(--line); border-radius: .55rem; padding: .6rem; }
 .comments .internal-note { background: #fff5e4; }
 .comments p { white-space: pre-wrap; overflow-wrap: anywhere; }
+#similar-tickets summary { cursor: pointer; font-weight: 700; }
+#draft-status, #similar-status, #log-finding { font-size: .85rem; }
 .comments time { font-size: .75rem; color: var(--muted); display: block; }
 .check { display: flex; gap: .5rem; align-items: center; }
 .check input { width: auto; }

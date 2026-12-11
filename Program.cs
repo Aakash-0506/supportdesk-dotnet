@@ -46,6 +46,8 @@ builder.Services.AddRateLimiter(options =>
             PermitLimit = demoEnabled ? 30 : 10,
             Window = TimeSpan.FromMinutes(1)
         }));
+    options.AddPolicy("DraftRequests", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.User.UserId(), _ => new FixedWindowRateLimiterOptions { PermitLimit = 6, Window = TimeSpan.FromMinutes(1) }));
     options.AddConcurrencyLimiter(EvidenceLimits.UploadPolicy, limit =>
     {
         limit.PermitLimit = 2;

@@ -35,6 +35,9 @@ namespace SupportDesk.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
 
+                    b.Property<int>("FailedLoginCount")
+                        .HasColumnType("int");
+
                     b.Property<bool>("IsActive")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("bit")
@@ -42,6 +45,9 @@ namespace SupportDesk.Migrations
 
                     b.Property<bool>("IsDemo")
                         .HasColumnType("bit");
+
+                    b.Property<DateTime?>("LockedUntil")
+                        .HasColumnType("datetime2");
 
                     b.Property<string>("Name")
                         .IsRequired()
@@ -123,6 +129,10 @@ namespace SupportDesk.Migrations
 
                     b.Property<int?>("SuggestedCategory")
                         .HasColumnType("int");
+
+                    b.Property<string>("SuggestedLogFinding")
+                        .HasMaxLength(360)
+                        .HasColumnType("nvarchar(360)");
 
                     b.Property<int?>("SuggestedPriority")
                         .HasColumnType("int");

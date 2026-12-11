@@ -26,19 +26,30 @@ public sealed class TicketHub : Hub<ITicketClient>
 
 public sealed class TicketEvents(IHubContext<TicketHub, ITicketClient> hub, DeskDb db, DeskSettings settings, ILogger<TicketEvents> logger)
 {
-    public async Task ChangedAsync(Ticket ticket, bool agentsOnly = false)
+    public Task ChangedAsync(Ticket ticket, bool agentsOnly = false) => ChangedAsync([ticket], agentsOnly);
+
+    public async Task ChangedAsync(IReadOnlyCollection<Ticket> tickets, bool agentsOnly = false)
     {
+        if (tickets.Count == 0) return;
         try
         {
+            var owners = agentsOnly ? Array.Empty<int>() : tickets.Select(ticket => ticket.EmployeeId).Distinct().ToArray();
             var users = await db.Users.AsNoTracking().Where(user => user.IsActive && (settings.DemoEnabled || !user.IsDemo) &&
-                (user.Role == Roles.Agent || (!agentsOnly && user.Id == ticket.EmployeeId && user.Role == Roles.Employee)))
-                .Select(user => new { user.Id, user.SessionVersion }).ToListAsync();
-            await hub.Clients.Groups(users.Select(user => TicketHub.SessionGroup(user.Id, user.SessionVersion)).ToArray())
-                .TicketChanged(ticket.Id);
+                (user.Role == Roles.Agent || (user.Role == Roles.Employee && owners.Contains(user.Id))))
+                .Select(user => new { user.Id, user.SessionVersion, user.Role }).ToListAsync();
+            var agents = users.Where(user => user.Role == Roles.Agent)
+                .Select(user => TicketHub.SessionGroup(user.Id, user.SessionVersion)).ToArray();
+            var employees = users.Where(user => user.Role == Roles.Employee)
+                .ToDictionary(user => user.Id, user => TicketHub.SessionGroup(user.Id, user.SessionVersion));
+            foreach (var ticket in tickets)
+            {
+                string[] audience = employees.TryGetValue(ticket.EmployeeId, out var owner) ? [.. agents, owner] : agents;
+                if (audience.Length > 0) await hub.Clients.Groups(audience).TicketChanged(ticket.Id);
+            }
         }
         catch (Exception exception)
         {
-            logger.LogWarning(exception, "Ticket {TicketId} was saved but its live notification failed", ticket.Id);
+            logger.LogWarning(exception, "Live notification failed for a batch of {Count} saved tickets", tickets.Count);
         }
     }
 
